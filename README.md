@@ -19,8 +19,8 @@ git clone https://github.com/NCBrady/NemesIIS.git
 cd NemesIIS
 ```
 
-This is a private repository; downloading or cloning requires an authorized
-GitHub account. No installer or SCCM console extension is required.
+This repository is public; anyone can download or clone it without a GitHub
+account. No installer or SCCM console extension is required.
 
 ### Repository files
 
