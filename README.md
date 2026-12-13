@@ -1,0 +1,154 @@
+# NemesIIS SCCM / IIS verification
+
+**Author:** Niall Brady  
+**Version:** 0.1  
+**Release date:** 13 December 2026
+
+A read-only Windows PowerShell UI based on
+[the original snippets](./snippets%20for%20testing%20and%20verifying%20against%20nemesiss%20CVE.ps1).
+The original script is unchanged.
+
+## Download
+
+In this repository, select **Code > Download ZIP**, then extract the archive
+on your Windows administration workstation or SCCM server. Alternatively,
+clone it:
+
+```powershell
+git clone https://github.com/NCBrady/NemesIIS.git
+cd NemesIIS
+```
+
+This is a private repository; downloading or cloning requires an authorized
+GitHub account. No installer or SCCM console extension is required.
+
+### Repository files
+
+| File | Purpose |
+| --- | --- |
+| [NemesIIS.UI.ps1](./NemesIIS.UI.ps1) | Windows desktop application and report export |
+| [NemesIIS.Checks.ps1](./NemesIIS.Checks.ps1) | Shared read-only collection checks; keep beside the UI |
+| [NemesIIS.Tests.ps1](./NemesIIS.Tests.ps1) | Portable regression tests using mock server data |
+| [Original snippets](./snippets%20for%20testing%20and%20verifying%20against%20nemesiss%20CVE.ps1) | Niall Brady's original reference script |
+
+## Start
+
+Keep [NemesIIS.UI.ps1](./NemesIIS.UI.ps1) and
+[NemesIIS.Checks.ps1](./NemesIIS.Checks.ps1) together. On Windows, open
+**Windows PowerShell 5.1 as administrator**, change to this directory and run:
+
+```powershell
+powershell.exe -NoProfile -STA -File .\NemesIIS.UI.ps1
+```
+
+Follow your organization's script signing/execution policy; the application
+does not bypass it. PowerShell 7 and non-Windows GUI hosts are not supported.
+Targets need IIS administration tools (`WebAdministration`), DISM PowerShell
+(`Get-WindowsPackage`), and permissions to read IIS files and the Security log.
+Missing modules, access failures and unavailable paths are shown as errors.
+
+## Use
+
+1. Enter `localhost` for the machine running the app, or one domain server
+   hostname/FQDN per line. Remote collection uses existing WinRM/PowerShell
+   remoting with Kerberos and the signed-in user's credentials. Domain DNS,
+   firewall access and an authorized remote account are required. The app
+   does not enable WinRM, alter TrustedHosts, or support workgroup/IP targets.
+2. Choose a primary-server or distribution-point **label**. Both run the same
+   selected checks; this is not automatic SCCM role detection. Different
+   labels/configurations can be collected in separate runs.
+3. Confirm the target-server IIS log root and dates. Defaults match the snippets:
+   updates since 8 December 2026, modified web files/process events since
+   1 November 2026, and IIS follow-up process events since 9 December 2026.
+   Log checks scan **all** `.log` files under the chosen root, without a date
+   filter. If sites log elsewhere, run again with each custom log root.
+4. Add any custom SCCM/WSUS web roots, one path per line. Modified `.aspx`,
+   `.ashx` and `.asmx` files are scanned in discovered IIS site, application
+   and virtual-directory roots, `C:\inetpub` when present, the original WSUS
+   defaults when present, and your additional roots. Absent default WSUS paths
+   are reported and are often normal on distribution points.
+5. Run all 17 checks (selected initially), or a subset. Collection runs in a
+   background PowerShell runspace; select rows to inspect evidence. Cancel
+   retains completed results and labels the report as partial. A new run
+   replaces the previous results.
+6. Export a JSON report containing metadata, targets, options, run status,
+   check summaries, counts and evidence. Reports may contain sensitive paths,
+   client IPs, log content and process command lines; protect them appropriately.
+
+## Checks and interpretation
+
+All snippet operations are represented: three update/package inventories;
+log inventory and suspicious strings; raw 500/401/403 matches; W3C status
+counts, 500 details and grouped requests; modified web files; websites and
+virtual directories; additional WSUS roots; latest ten 4688 events; IIS child
+processes; oldest retained 4688 event; and follow-up IIS child processes.
+The two overlapping positional/XML IIS-parent snippets are consolidated into
+one named-XML-field check, avoiding event-version-dependent property indexes.
+
+- **Completed:** collection completed; not a security pass.
+- **Review:** evidence or inventory needs human assessment; not confirmed compromise.
+- **Warning:** incomplete/missing evidence or a coverage caveat.
+- **Error:** a check or connection failed; the message is preserved.
+
+The evidence limit defaults to 500 rows per check. Matching counts, status
+counts and grouped totals cover the full scan; exported/displayed evidence is
+explicitly marked when truncated. Web-file evidence is sorted after retaining
+the first matching files in traversal order, not guaranteed to be the newest
+files when truncated. Overlapping web roots are deduplicated within each
+web-file check. Log analysis streams file content but retains status/group keys; very
+large collections can still take substantial time and memory.
+
+W3C status parsing follows each file's `#Fields` headers, including header
+changes within a file. Malformed rows, missing headers and absent `sc-status`
+are reported rather than interpreted as zero errors. Raw HTTP response matches
+can also match non-status fields. Process analysis uses named XML fields and
+reports missing parent/command-line evidence. Event 4688 collection depends on
+process creation auditing; command lines require the corresponding audit
+policy. The oldest retained event cannot establish continuous audit coverage.
+
+**This app neither exploits the CVE nor installs patches.** Update dates,
+HTTP errors, recently modified web files and IIS child processes are evidence,
+not a protection verdict. `Get-HotFix` is not an exhaustive .NET update list.
+Verify applicable OS/.NET updates, installed package states, supersedence and
+required restarts. No findings do not rule out past or present compromise.
+
+## About / sources
+
+The About dialog includes the author, version, release date, a CVE summary,
+limitations and buttons opening:
+
+- [Microsoft KB5139776](https://support.microsoft.com/en-us/servicing/dotnetframework/microsoft-server/2022/2026/12/december-8-2026-5139776):
+  December 8, 2026 cumulative security update for .NET Framework 3.5, 4.8 and
+  4.8.1 on Windows Server 2022, addressing CVE-2026-142748 remote code execution.
+  The article links to KB5137287 and KB5137284 for individual .NET versions;
+  other OS versions require their applicable updates.
+- [Niall Brady's windows-noob article](https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-servers-protection-against-nemesiis-cve-2026-142748/).
+
+## Validation
+
+Run the portable, mocked regression checks with:
+
+```powershell
+pwsh -NoProfile -File .\NemesIIS.Tests.ps1
+```
+
+These validate collection logic without contacting or modifying servers. Real
+WPF rendering, IIS/DISM access and domain remoting require a Windows validation
+run; they cannot be verified on a Linux workstation.
+
+## Troubleshooting
+
+| Symptom | Action |
+| --- | --- |
+| PowerShell 7 / STA error | Use `powershell.exe -NoProfile -STA`, not `pwsh`, for the UI. |
+| Script blocked by execution policy | Follow your organization's approval/signing policy; do not bypass security controls. |
+| `WebAdministration` or `Get-WindowsPackage` unavailable | Confirm IIS management scripting tools and DISM PowerShell are installed on the target. |
+| Remote connection / Kerberos failure | Verify the hostname/FQDN, domain connectivity, existing WinRM configuration, firewall rules and account authorization. |
+| Security log access denied | Run with an account authorized to read that server's Security log. |
+| No process creation events or command lines | Check event 4688 auditing, command-line audit policy, requested dates and retention; no records do not mean no compromise. |
+| No IIS logs found | Verify each site's logging configuration and target-server log location. |
+| Evidence truncated | Increase the evidence limit or rerun a narrower collection; full matching counts are still shown. |
+
+Exported reports are intentionally excluded from Git by the supplied
+`.gitignore`. Do not upload real server logs or reports without reviewing and
+sanitizing sensitive information.

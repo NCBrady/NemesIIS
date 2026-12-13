@@ -1,0 +1,383 @@
+<#
+.SYNOPSIS
+Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
+.NOTES
+Author: Niall Brady
+Version: 0.1
+Released: 2026-12-13
+Run in elevated Windows PowerShell 5.1 with -STA.
+#>
+#Requires -Version 5.1
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+if ($env:OS -ne 'Windows_NT' -or $PSVersionTable.PSEdition -ne 'Desktop') {
+    throw 'Launch this application using Windows PowerShell 5.1 (powershell.exe), not PowerShell 7.'
+}
+if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
+    throw 'An STA thread is required. Launch: powershell.exe -NoProfile -STA -File .\NemesIIS.UI.ps1'
+}
+
+$corePath = Join-Path $PSScriptRoot 'NemesIIS.Checks.ps1'
+. $corePath
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+$microsoftUrl = 'https://support.microsoft.com/en-us/servicing/dotnetframework/microsoft-server/2022/2026/12/december-8-2026-5139776'
+$blogUrl = 'https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-servers-protection-against-nemesiis-cve-2026-142748/'
+
+[xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="NemesIIS - SCCM / IIS verification | Niall Brady | v0.1 | 2026-12-13"
+        Width="1180" Height="850" MinWidth="950" MinHeight="730" WindowStartupLocation="CenterScreen"
+        Background="#F3F5F8">
+  <Grid Margin="16">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/><RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <StackPanel Grid.Row="0" Margin="0,0,0,12">
+      <TextBlock Text="NemesIIS verification for SCCM / IIS" FontSize="25" FontWeight="SemiBold"/>
+      <TextBlock Text="Niall Brady  |  Version 0.1  |  13 December 2026" Margin="0,4,0,4"/>
+      <TextBlock Text="Read-only evidence collection. Findings are not a protection verdict or proof of compromise."
+                 Foreground="#8A3900" TextWrapping="Wrap"/>
+    </StackPanel>
+    <Grid Grid.Row="1">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="3*"/></Grid.ColumnDefinitions>
+      <StackPanel Grid.Column="0" Margin="0,0,14,0">
+        <TextBlock Text="Servers (one hostname/FQDN per line; localhost runs locally)"/>
+        <TextBox x:Name="Servers" Text="localhost" Height="68" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" Margin="0,4,0,6"/>
+        <TextBlock Text="Server role label (same checks for both roles)"/>
+        <ComboBox x:Name="Role" SelectedIndex="0" Margin="0,4,0,6">
+          <ComboBoxItem Content="Primary server"/><ComboBoxItem Content="Distribution point"/>
+          <ComboBoxItem Content="Primary server + distribution point"/>
+        </ComboBox>
+        <TextBlock Text="IIS log root (on each target server)"/>
+        <TextBox x:Name="LogPath" Text="C:\inetpub\logs\LogFiles" Margin="0,4,0,6"/>
+        <TextBlock Text="Additional web roots (one target-server path per line)"/>
+        <TextBox x:Name="AdditionalPaths" Height="45" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" Margin="0,4,0,6"/>
+      </StackPanel>
+      <Grid Grid.Column="1">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <UniformGrid Grid.Row="0" Columns="2">
+          <StackPanel Margin="0,0,8,6"><TextBlock Text="Updates installed since"/><DatePicker x:Name="PatchSince" Margin="0,4,0,0"/></StackPanel>
+          <StackPanel Margin="0,0,0,6"><TextBlock Text="Modified web files since"/><DatePicker x:Name="FileSince" Margin="0,4,0,0"/></StackPanel>
+          <StackPanel Margin="0,0,8,6"><TextBlock Text="Process events since"/><DatePicker x:Name="EventSince" Margin="0,4,0,0"/></StackPanel>
+          <StackPanel Margin="0,0,0,6"><TextBlock Text="IIS follow-up processes since"/><DatePicker x:Name="FollowUpSince" Margin="0,4,0,0"/></StackPanel>
+        </UniformGrid>
+        <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,6">
+          <TextBlock Text="Evidence rows per check:" VerticalAlignment="Center"/>
+          <TextBox x:Name="DetailLimit" Text="500" Width="70" Margin="8,0,0,0"/>
+        </StackPanel>
+        <GroupBox Grid.Row="2" Header="Checks (all selected by default)">
+          <ScrollViewer Height="112" VerticalScrollBarVisibility="Auto">
+            <WrapPanel x:Name="Checks"/>
+          </ScrollViewer>
+        </GroupBox>
+      </Grid>
+    </Grid>
+    <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,10,0,10">
+      <Button x:Name="Run" Content="Run selected tests" Padding="16,7" Margin="0,0,8,0"/>
+      <Button x:Name="Cancel" Content="Cancel" Padding="16,7" Margin="0,0,8,0" IsEnabled="False"/>
+      <Button x:Name="Export" Content="Export JSON report" Padding="16,7" Margin="0,0,8,0" IsEnabled="False"/>
+      <Button x:Name="About" Content="About / CVE information" Padding="16,7"/>
+    </StackPanel>
+    <Grid Grid.Row="3">
+      <Grid.RowDefinitions><RowDefinition Height="3*"/><RowDefinition Height="8"/><RowDefinition Height="2*"/></Grid.RowDefinitions>
+      <DataGrid x:Name="Results" Grid.Row="0" AutoGenerateColumns="False" IsReadOnly="True"
+                CanUserAddRows="False" SelectionMode="Single" HeadersVisibility="Column">
+        <DataGrid.Columns>
+          <DataGridTextColumn Header="Server" Binding="{Binding Target}" Width="150"/>
+          <DataGridTextColumn Header="Check" Binding="{Binding Check}" Width="250"/>
+          <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="90"/>
+          <DataGridTextColumn Header="Total" Binding="{Binding Total}" Width="65"/>
+          <DataGridTextColumn Header="Summary" Binding="{Binding Summary}" Width="*"/>
+        </DataGrid.Columns>
+      </DataGrid>
+      <GridSplitter Grid.Row="1" Height="5" HorizontalAlignment="Stretch"/>
+      <TextBox x:Name="Details" Grid.Row="2" IsReadOnly="True" AcceptsReturn="True"
+               FontFamily="Consolas" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"
+               Text="Select a result to see its evidence and collection notes."/>
+    </Grid>
+    <TextBlock x:Name="Status" Grid.Row="4" Text="Ready. Use an elevated account authorized to read the target servers."
+               TextWrapping="Wrap" Margin="0,10,0,0"/>
+  </Grid>
+</Window>
+'@
+$window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$controls = @{}
+foreach ($name in @('Servers', 'Role', 'LogPath', 'AdditionalPaths', 'PatchSince', 'FileSince',
+        'EventSince', 'FollowUpSince', 'DetailLimit', 'Checks', 'Run', 'Cancel', 'Export', 'About',
+        'Results', 'Details', 'Status')) {
+    $controls[$name] = $window.FindName($name)
+}
+$controls.PatchSince.SelectedDate = [datetime]'2026-12-08'
+$controls.FileSince.SelectedDate = [datetime]'2026-11-01'
+$controls.EventSince.SelectedDate = [datetime]'2026-11-01'
+$controls.FollowUpSince.SelectedDate = [datetime]'2026-12-09'
+foreach ($entry in $script:NemesIISCheckNames.GetEnumerator()) {
+    $box = New-Object Windows.Controls.CheckBox
+    $box.Content = $entry.Value; $box.Tag = $entry.Key; $box.IsChecked = $true
+    $box.Width = 265; $box.Margin = [Windows.Thickness]::new(4)
+    [void]$controls.Checks.Children.Add($box)
+}
+
+$state = @{
+    Worker = $null; Handle = $null; StopHandle = $null; CancelRequested = $false
+    Output = $null; Seen = 0; ErrorsSeen = 0
+    Results = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
+    Options = $null; Targets = @(); Started = $null; Finished = $null; RunStatus = 'Not started'
+}
+$controls.Results.ItemsSource = $state.Results
+$timer = New-Object Windows.Threading.DispatcherTimer
+$timer.Interval = [timespan]::FromMilliseconds(300)
+
+function Show-AppError {
+    param([string]$Message)
+    [void][Windows.MessageBox]::Show($window, $Message, 'NemesIIS', 'OK', 'Error')
+}
+function Set-Running {
+    param([bool]$Running)
+    foreach ($name in @('Run', 'Servers', 'Role', 'LogPath', 'AdditionalPaths', 'PatchSince',
+            'FileSince', 'EventSince', 'FollowUpSince', 'DetailLimit', 'Checks')) {
+        $controls[$name].IsEnabled = -not $Running
+    }
+    $controls.Cancel.IsEnabled = $Running
+    $controls.Export.IsEnabled = -not $Running -and $state.Results.Count -gt 0
+}
+function Receive-Results {
+    while ($state.Seen -lt $state.Output.Count) {
+        $state.Results.Add($state.Output[$state.Seen])
+        $state.Seen++
+    }
+    while ($state.ErrorsSeen -lt $state.Worker.Streams.Error.Count) {
+        $errorRecord = $state.Worker.Streams.Error[$state.ErrorsSeen]
+        $state.Results.Add([pscustomobject]@{
+            Target = '(worker)'; Server = ''; Role = ''; Check = 'Collection error'; CheckId = 'Worker'
+            Status = 'Error'; Summary = $errorRecord.ToString(); Total = 0; Details = @(); Truncated = $false
+            CheckedAt = (Get-Date).ToString('o'); Seconds = 0
+        })
+        $state.ErrorsSeen++
+    }
+}
+function Complete-Run {
+    param([string]$RunStatus)
+    $timer.Stop()
+    try {
+        try { [void]$state.Worker.EndInvoke($state.Handle) }
+        catch {
+            if ($RunStatus -ne 'Cancelled' -or $_.Exception.InnerException -isnot [Management.Automation.PipelineStoppedException]) {
+                $RunStatus = 'Failed'
+                Show-AppError $_.Exception.Message
+            }
+        }
+        Receive-Results
+        if ($RunStatus -eq 'Completed' -and @($state.Results | Where-Object Status -eq 'Error').Count -gt 0) {
+            $RunStatus = 'Completed with errors'
+        }
+        $state.RunStatus = $RunStatus; $state.Finished = (Get-Date).ToString('o')
+        $controls.Status.Text = "$RunStatus. $($state.Results.Count) results. Review warnings, findings and evidence gaps before drawing conclusions."
+    }
+    finally {
+        $state.Worker.Dispose(); $state.Worker = $null; $state.Handle = $null; $state.StopHandle = $null
+        Set-Running $false
+    }
+}
+
+$workerScript = {
+    param($CorePath, $Targets, $Options)
+    $ErrorActionPreference = 'Stop'
+    . $CorePath
+    $coreText = Get-Content -LiteralPath $CorePath -Raw
+    $remote = [scriptblock]::Create("param([hashtable]`$Options)`n" + $coreText + "`nInvoke-NemesIISChecks -Options `$Options")
+    foreach ($target in $Targets) {
+        try {
+            if ($target -in @('localhost', '.', $env:COMPUTERNAME)) {
+                Invoke-NemesIISChecks -Options $Options | Select-Object *, @{ Name = 'Target'; Expression = { $target } }
+            }
+            else {
+                # Default domain authentication; no TrustedHosts or server configuration changes.
+                $sessionOptions = New-PSSessionOption -OpenTimeout 15000 -OperationTimeout 180000
+                Invoke-Command -ComputerName $target -Authentication Kerberos -SessionOption $sessionOptions `
+                    -ScriptBlock $remote -ArgumentList $Options -ErrorAction Stop |
+                    Select-Object *, @{ Name = 'Target'; Expression = { $target } }
+            }
+        }
+        catch {
+            [pscustomobject]@{
+                Target = $target; Server = $target; Role = $Options.Role; CheckId = 'Connection'
+                Check = 'Server collection / connection'; Status = 'Error'; Summary = $_.Exception.Message
+                Total = 0; Details = @(); Truncated = $false; CheckedAt = (Get-Date).ToString('o'); Seconds = 0
+            }
+        }
+    }
+}
+$controls.Run.Add_Click({
+    try {
+        $targets = @($controls.Servers.Text -split '\r?\n' | ForEach-Object { $_.Trim() } |
+            Where-Object { $_ } | Select-Object -Unique)
+        if ($targets.Count -eq 0) { throw 'Enter at least one server.' }
+        foreach ($target in $targets) {
+            if ($target -ne '.' -and $target -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]*$') {
+                throw "Use hostnames or FQDNs, not URLs: $target"
+            }
+        }
+        $ids = @($controls.Checks.Children | Where-Object IsChecked | ForEach-Object { [string]$_.Tag })
+        if ($ids.Count -eq 0) { throw 'Select at least one check.' }
+        $limit = 0
+        if (-not [int]::TryParse($controls.DetailLimit.Text, [ref]$limit) -or $limit -lt 1 -or $limit -gt 100000) {
+            throw 'Evidence rows per check must be between 1 and 100000. Counts always cover the full scan.'
+        }
+        foreach ($name in @('PatchSince', 'FileSince', 'EventSince', 'FollowUpSince')) {
+            if ($null -eq $controls[$name].SelectedDate) { throw "Select a valid date for $name." }
+        }
+        if ($controls.FollowUpSince.SelectedDate -lt $controls.EventSince.SelectedDate) {
+            throw 'The IIS follow-up date must be on or after the process event start date.'
+        }
+        if ([string]::IsNullOrWhiteSpace($controls.LogPath.Text)) { throw 'Enter an IIS log root on the target servers.' }
+        $options = @{
+            Role = [string]$controls.Role.SelectedItem.Content
+            CheckIds = $ids; DetailLimit = $limit; LogPath = $controls.LogPath.Text.Trim()
+            PatchSince = [datetime]$controls.PatchSince.SelectedDate
+            FileSince = [datetime]$controls.FileSince.SelectedDate
+            EventSince = [datetime]$controls.EventSince.SelectedDate
+            FollowUpSince = [datetime]$controls.FollowUpSince.SelectedDate
+            AdditionalPaths = @($controls.AdditionalPaths.Text -split '\r?\n' |
+                ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        }
+        $state.Results.Clear(); $state.Seen = 0; $state.ErrorsSeen = 0
+        $state.CancelRequested = $false; $state.StopHandle = $null
+        $state.Options = $options; $state.Targets = $targets
+        $state.Started = (Get-Date).ToString('o'); $state.Finished = $null; $state.RunStatus = 'Running'
+        $controls.Details.Text = 'Select a result to see evidence.'
+        $state.Worker = [powershell]::Create()
+        [void]$state.Worker.AddScript($workerScript.ToString()).AddArgument($corePath).AddArgument($targets).AddArgument($options)
+        $state.Output = New-Object 'System.Management.Automation.PSDataCollection[psobject]'
+        $inputCollection = New-Object 'System.Management.Automation.PSDataCollection[psobject]'
+        $inputCollection.Complete()
+        $state.Handle = $state.Worker.BeginInvoke($inputCollection, $state.Output)
+        Set-Running $true
+        $controls.Status.Text = "Running $($ids.Count) checks on $($targets.Count) server(s). Large logs/security event histories can take time."
+        $timer.Start()
+    }
+    catch {
+        if ($null -ne $state.Worker -and $null -eq $state.Handle) {
+            $state.Worker.Dispose(); $state.Worker = $null
+        }
+        Show-AppError $_.Exception.Message
+    }
+})
+$timer.Add_Tick({
+    try {
+        Receive-Results
+        if ($state.CancelRequested) {
+            $controls.Status.Text = "Cancelling: $($state.Results.Count) partial results retained."
+            if ($state.StopHandle.IsCompleted) {
+                $state.Worker.EndStop($state.StopHandle)
+                Complete-Run 'Cancelled'
+            }
+        }
+        else {
+            $controls.Status.Text = "Running: $($state.Results.Count) results collected. Select a row for details."
+            if ($state.Handle.IsCompleted) { Complete-Run 'Completed' }
+        }
+    }
+    catch {
+        $timer.Stop()
+        Show-AppError $_.Exception.Message
+        if ($null -ne $state.Worker) { $state.Worker.Stop(); Complete-Run 'Failed' }
+    }
+})
+$controls.Cancel.Add_Click({
+    try {
+        $controls.Status.Text = 'Cancelling; partial results will be retained.'
+        $state.StopHandle = $state.Worker.BeginStop($null, $null)
+        $state.CancelRequested = $true
+        $controls.Cancel.IsEnabled = $false
+    }
+    catch { Show-AppError $_.Exception.Message }
+})
+$controls.Results.Add_SelectionChanged({
+    $row = $controls.Results.SelectedItem
+    if ($null -ne $row) {
+        $controls.Details.Text = "$($row.Target) | $($row.Check) | $($row.Status)`r`n$($row.Summary)`r`n" +
+            "Total: $($row.Total) | Evidence truncated: $($row.Truncated)`r`n`r`n" +
+            (ConvertTo-Json -InputObject @($row.Details) -Depth 8)
+    }
+})
+$controls.Export.Add_Click({
+    $dialog = New-Object Microsoft.Win32.SaveFileDialog
+    $dialog.Filter = 'JSON report (*.json)|*.json'
+    $dialog.FileName = 'NemesIIS-report-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.json'
+    if ($dialog.ShowDialog($window)) {
+        try {
+            $report = [ordered]@{
+                Application = 'NemesIIS SCCM / IIS verification'; Author = 'Niall Brady'
+                Version = '0.1'; ReleaseDate = '2026-12-13'; CVE = 'CVE-2026-142748'
+                MicrosoftArticle = $microsoftUrl; Blog = $blogUrl
+                RunStatus = $state.RunStatus; Started = $state.Started; Finished = $state.Finished
+                Targets = $state.Targets; Options = $state.Options
+                Disclaimer = 'Read-only heuristic evidence, not a protection verdict. Missing evidence and no matches do not rule out compromise.'
+                Results = @($state.Results)
+            }
+            ConvertTo-Json -InputObject $report -Depth 12 |
+                Set-Content -LiteralPath $dialog.FileName -Encoding UTF8 -ErrorAction Stop
+            $controls.Status.Text = "Report saved: $($dialog.FileName). Treat logs and command lines as sensitive."
+        }
+        catch { Show-AppError $_.Exception.Message }
+    }
+})
+$controls.About.Add_Click({
+    $about = New-Object Windows.Window
+    $about.Title = 'About NemesIIS verification'; $about.Owner = $window
+    $about.Width = 650; $about.Height = 480; $about.WindowStartupLocation = 'CenterOwner'
+    $panel = New-Object Windows.Controls.StackPanel
+    $panel.Margin = [Windows.Thickness]::new(20)
+    $text = New-Object Windows.Controls.TextBlock
+    $text.TextWrapping = 'Wrap'
+    $text.Text = @"
+NemesIIS SCCM / IIS verification
+Author: Niall Brady
+Version: 0.1 | Released: 13 December 2026
+
+CVE-2026-142748 is a .NET Framework remote code execution vulnerability, referred to as NemesIIS in the accompanying blog.
+
+Niall Brady's article describes unauthenticated exploitation of IIS / ASP.NET on .NET Framework through crafted HTTP request paths and reports active attacks. SCCM primary servers and distribution points hosting IIS should be assessed.
+
+Microsoft's December 8, 2026 article KB5139776 covers .NET Framework 3.5, 4.8 and 4.8.1 on Windows Server 2022. It links to KB5137287 (3.5/4.8) and KB5137284 (3.5/4.8.1). Other Windows Server versions require their applicable updates; this app does not infer protection from a date or a single KB.
+
+Based on Niall Brady's SCCM verification snippets and windows-noob article. Collects update/package inventory, IIS logs and paths, modified web files, and Security event 4688 evidence for primary servers and distribution points.
+
+No exploits, patch installation or server configuration changes are performed. Review findings, patch applicability/supersedence, restart requirements and audit/log coverage. No matches do not prove the server is uncompromised.
+"@
+    [void]$panel.Children.Add($text)
+    foreach ($link in @(@{ Label = 'Open Microsoft update article'; Url = $microsoftUrl },
+            @{ Label = "Open Niall Brady's windows-noob article"; Url = $blogUrl })) {
+        $button = New-Object Windows.Controls.Button
+        $button.Content = $link.Label; $button.Tag = $link.Url
+        $button.Margin = [Windows.Thickness]::new(0, 10, 0, 0); $button.Padding = [Windows.Thickness]::new(6)
+        $button.Add_Click({
+            param($sender, $eventArgs)
+            try { Start-Process -FilePath ([string]$sender.Tag) -ErrorAction Stop }
+            catch { Show-AppError $_.Exception.Message }
+        })
+        [void]$panel.Children.Add($button)
+    }
+    $scroll = New-Object Windows.Controls.ScrollViewer
+    $scroll.VerticalScrollBarVisibility = 'Auto'; $scroll.Content = $panel
+    $about.Content = $scroll
+    [void]$about.ShowDialog()
+})
+$window.Add_Closing({
+    param($sender, $eventArgs)
+    if ($null -ne $state.Worker) {
+        $choice = [Windows.MessageBox]::Show($window, 'Cancel the running collection and close? Unsaved results will be lost.',
+            'NemesIIS', 'YesNo', 'Warning')
+        if ($choice -ne 'Yes') { $eventArgs.Cancel = $true; return }
+        $timer.Stop(); $state.Worker.Stop(); $state.Worker.Dispose(); $state.Worker = $null
+    }
+})
+try { [void]$window.ShowDialog() }
+finally {
+    $timer.Stop()
+    if ($null -ne $state.Worker) { $state.Worker.Stop(); $state.Worker.Dispose() }
+}

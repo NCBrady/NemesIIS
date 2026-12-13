@@ -1,0 +1,388 @@
+# NemesIIS verification checks
+# Author: Niall Brady
+# Version: 0.1
+# Released: 2026-12-13
+
+Set-StrictMode -Version 2.0
+
+$script:NemesIISCheckNames = [ordered]@{
+    Updates = 'Updates installed since patch release'
+    Packages = '.NET and rollup package inventory'
+    RecentUpdates = 'Last 15 installed updates'
+    LogInventory = 'IIS log inventory'
+    Indicators = 'Suspicious strings in IIS logs'
+    ResponseLines = 'HTTP 500 / 401 / 403 log lines'
+    StatusSummary = 'W3C HTTP status summary'
+    Status500 = 'HTTP 500 request details'
+    Status500Groups = 'HTTP 500 grouped requests'
+    WebFiles = 'Recently modified IIS web files'
+    Websites = 'IIS websites'
+    VirtualDirectories = 'IIS virtual directories'
+    AdditionalFiles = 'Recently modified WSUS / additional web files'
+    RecentProcesses = 'Last 10 process creation events'
+    IISProcesses = 'Processes spawned by IIS'
+    Retention = 'Oldest retained process creation event'
+    PostPatchProcesses = 'Processes spawned by IIS since follow-up date'
+}
+
+function Add-NemesIISEvidence {
+    param(
+        [System.Collections.Generic.List[object]]$List,
+        [object]$Item,
+        [int]$Limit
+    )
+    if ($List.Count -lt $Limit) { $List.Add($Item) }
+}
+
+function Read-NemesIISLogs {
+    param([object[]]$Files, [int]$Limit = 500)
+
+    $indicators = New-Object 'System.Collections.Generic.List[object]'
+    $responses = New-Object 'System.Collections.Generic.List[object]'
+    $errors500 = New-Object 'System.Collections.Generic.List[object]'
+    $statusCounts = @{}
+    $groups500 = @{}
+    $indicatorCount = 0
+    $responseCount = 0
+    $error500Count = 0
+    $malformed = 0
+    $missingStatus = 0
+    $unparsed = 0
+    foreach ($file in $Files) {
+        $fields = $null
+        $lineNumber = 0
+        Get-Content -LiteralPath $file.FullName -ErrorAction Stop | ForEach-Object {
+            $lineNumber++
+            $line = $_
+            $evidence = [pscustomobject]@{ Path = $file.FullName; LineNumber = $lineNumber; Line = $line }
+            if ($line -match '%E2%80|ExternalSource|%23If|WinSxS') {
+                $indicatorCount++
+                Add-NemesIISEvidence $indicators $evidence $Limit
+            }
+            if ($line -match '\s500\s|\s401\s|\s403\s') {
+                $responseCount++
+                Add-NemesIISEvidence $responses $evidence $Limit
+            }
+            if ($line -match '^#Fields:\s+(.+)$') {
+                $fields = $Matches[1].Trim() -split '\s+'
+            }
+            elseif ($line -and $line -notmatch '^#') {
+                if (-not $fields) {
+                    $unparsed++
+                }
+                else {
+                    $values = $line.Trim() -split '\s+'
+                    if ($values.Count -ne $fields.Count) {
+                        $malformed++
+                    }
+                    else {
+                        $record = [ordered]@{}
+                        for ($i = 0; $i -lt $fields.Count; $i++) { $record[$fields[$i]] = $values[$i] }
+                        if (-not $record.Contains('sc-status')) {
+                            $missingStatus++
+                        }
+                        else {
+                            $status = $record['sc-status']
+                            if (-not $statusCounts.ContainsKey($status)) { $statusCounts[$status] = 0 }
+                            $statusCounts[$status]++
+                            if ($status -eq '500') {
+                                $error500Count++
+                                $detail = [ordered]@{ Path = $file.FullName; LineNumber = $lineNumber }
+                                foreach ($name in @('date', 'time', 'c-ip', 'cs-method', 'cs-uri-stem', 'cs-uri-query',
+                                        'sc-status', 'sc-substatus', 'sc-win32-status')) {
+                                    $detail[$name] = $record[$name]
+                                }
+                                Add-NemesIISEvidence $errors500 ([pscustomobject]$detail) $Limit
+                                # A structured key avoids collisions when optional W3C fields are absent.
+                                $key = ConvertTo-Json -InputObject @($record['cs-method'], $record['cs-uri-stem'],
+                                    $record['sc-win32-status']) -Compress
+                                if (-not $groups500.ContainsKey($key)) {
+                                    $groups500[$key] = [pscustomobject]@{
+                                        Count = 0
+                                        Method = $record['cs-method']
+                                        UriStem = $record['cs-uri-stem']
+                                        Win32Status = $record['sc-win32-status']
+                                    }
+                                }
+                                $groups500[$key].Count++
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    [pscustomobject]@{
+        Indicators = $indicators.ToArray(); IndicatorCount = $indicatorCount
+        Responses = $responses.ToArray(); ResponseCount = $responseCount
+        Errors500 = $errors500.ToArray(); Error500Count = $error500Count
+        StatusSummary = @($statusCounts.GetEnumerator() | Sort-Object Value -Descending |
+            ForEach-Object { [pscustomobject]@{ Count = $_.Value; Status = $_.Key } })
+        Groups500 = @($groups500.Values | Sort-Object Count -Descending)
+        ParseIssues = $malformed + $missingStatus + $unparsed
+        ParseNote = "Rows omitted from status analysis: malformed=$malformed; missing sc-status=$missingStatus; no #Fields header=$unparsed."
+    }
+}
+
+function ConvertFrom-NemesIISEvent {
+    param([object]$Event)
+    [xml]$xml = $Event.ToXml()
+    $data = @{}
+    foreach ($item in $xml.Event.EventData.Data) { $data[[string]$item.Name] = [string]$item.'#text' }
+    $parent = $data['ParentProcessName']
+    if (-not $parent) { $parent = $data['CreatorProcessName'] }
+    [pscustomobject]@{
+        TimeCreated = $Event.TimeCreated
+        Id = $Event.Id
+        ParentProcess = $parent
+        NewProcess = $data['NewProcessName']
+        CommandLine = $data['CommandLine']
+    }
+}
+
+function Get-NemesIISProcessEvents {
+    param([datetime]$StartTime, [switch]$Oldest, [int]$MaxEvents = 0)
+    $filter = @{ LogName = 'Security'; Id = 4688 }
+    if (-not $Oldest) { $filter.StartTime = $StartTime }
+    $parameters = @{ FilterHashtable = $filter; ErrorAction = 'Stop' }
+    if ($Oldest) { $parameters.Oldest = $true }
+    if ($MaxEvents -gt 0) { $parameters.MaxEvents = $MaxEvents }
+    try { Get-WinEvent @parameters }
+    catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { return }
+        throw
+    }
+}
+
+function Invoke-NemesIISChecks {
+    param([hashtable]$Options)
+
+    $ErrorActionPreference = 'Stop'
+    $cache = @{}
+    $limit = [int]$Options.DetailLimit
+    if ($limit -lt 1) { throw 'DetailLimit must be at least 1.' }
+
+    function Invoke-Check {
+        param([string]$Id, [scriptblock]$Action)
+        if ($Options.CheckIds -notcontains $Id) { return }
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+            $outcome = & $Action
+            [pscustomobject]@{
+                Server = $env:COMPUTERNAME; Role = $Options.Role; CheckId = $Id
+                Check = $script:NemesIISCheckNames[$Id]; Status = $outcome.Status
+                Summary = $outcome.Summary; Total = $outcome.Total
+                Details = @($outcome.Details); Truncated = ($outcome.Total -gt @($outcome.Details).Count)
+                CheckedAt = (Get-Date).ToString('o'); Seconds = [math]::Round($watch.Elapsed.TotalSeconds, 2)
+            }
+        }
+        catch {
+            [pscustomobject]@{
+                Server = $env:COMPUTERNAME; Role = $Options.Role; CheckId = $Id
+                Check = $script:NemesIISCheckNames[$Id]; Status = 'Error'
+                Summary = $_.Exception.Message; Total = 0; Details = @(); Truncated = $false
+                CheckedAt = (Get-Date).ToString('o'); Seconds = [math]::Round($watch.Elapsed.TotalSeconds, 2)
+            }
+        }
+    }
+    function New-Outcome {
+        param([object[]]$Rows, [string]$Summary, [string]$Status = 'Completed', [int]$Total = -1)
+        if ($Total -lt 0) { $Total = @($Rows).Count }
+        if ($Total -gt $limit) { $Summary += " Showing the first $limit evidence rows; total=$Total." }
+        @{ Status = $Status; Summary = $Summary; Total = $Total; Details = @($Rows | Select-Object -First $limit) }
+    }
+    function Get-Logs {
+        if (-not $cache.ContainsKey('LogFiles')) {
+            if (-not (Test-Path -LiteralPath $Options.LogPath -PathType Container)) {
+                throw "IIS log directory is unavailable: $($Options.LogPath)"
+            }
+            $cache.LogFiles = @(Get-ChildItem -LiteralPath $Options.LogPath -Recurse -File -Filter '*.log')
+        }
+        if ($cache.LogFiles.Count -eq 0) { throw "No .log files found in $($Options.LogPath). Evidence is unavailable." }
+        $cache.LogFiles
+    }
+    function Get-Analysis {
+        if (-not $cache.ContainsKey('Analysis')) {
+            $cache.Analysis = Read-NemesIISLogs -Files @(Get-Logs) -Limit $limit
+        }
+        $cache.Analysis
+    }
+    function Get-IISInventory {
+        param([string]$Kind)
+        if (-not $cache.ContainsKey($Kind)) {
+            Import-Module WebAdministration -ErrorAction Stop
+            switch ($Kind) {
+                'Sites' { $cache.Sites = @(Get-Website | Select-Object Name, State, PhysicalPath) }
+                'VirtualDirectories' {
+                    $cache.VirtualDirectories = @(Get-WebVirtualDirectory | Select-Object Site, Application, Path, PhysicalPath)
+                }
+                'Applications' { $cache.Applications = @(Get-WebApplication | Select-Object Path, PhysicalPath) }
+            }
+        }
+    }
+    function Get-WebFiles {
+        param([string[]]$Paths)
+        $rows = New-Object 'System.Collections.Generic.List[object]'
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $count = 0
+        foreach ($path in @($Paths | Where-Object { $_ } | Sort-Object -Unique)) {
+            $expanded = [Environment]::ExpandEnvironmentVariables($path)
+            if (-not (Test-Path -LiteralPath $expanded -PathType Container)) {
+                throw "Web directory is unavailable: $expanded"
+            }
+            Get-ChildItem -LiteralPath $expanded -Recurse -File |
+                Where-Object { $_.Extension -in '.aspx', '.ashx', '.asmx' -and $_.LastWriteTime -ge $Options.FileSince } |
+                ForEach-Object {
+                    if ($seen.Add($_.FullName)) {
+                        $count++
+                        Add-NemesIISEvidence $rows ($_ | Select-Object FullName, CreationTime, LastWriteTime, Length) $limit
+                    }
+                }
+        }
+        $state = 'Completed'
+        if ($count -gt 0) { $state = 'Review' }
+        New-Outcome -Rows @($rows.ToArray() | Sort-Object LastWriteTime -Descending) -Total $count -Status $state `
+            -Summary 'Modified web files are investigation leads, not confirmed web shells. Scan includes discovered IIS roots.'
+    }
+    function Get-ProcessAnalysis {
+        if (-not $cache.ContainsKey('Processes')) {
+            $iis = New-Object 'System.Collections.Generic.List[object]'
+            $post = New-Object 'System.Collections.Generic.List[object]'
+            $recent = New-Object 'System.Collections.Generic.List[object]'
+            $count = 0; $iisCount = 0; $postCount = 0; $missingParent = 0; $missingCommand = 0
+            Get-NemesIISProcessEvents -StartTime $Options.EventSince | ForEach-Object {
+                $count++
+                Add-NemesIISEvidence $recent ($_ | Select-Object TimeCreated, Id, Message) 10
+                $row = ConvertFrom-NemesIISEvent $_
+                if (-not $row.ParentProcess) { $missingParent++ }
+                if ($row.ParentProcess -match '(?i)(^|[\\/])w3wp\.exe$') {
+                    $iisCount++
+                    if (-not $row.CommandLine) { $missingCommand++ }
+                    Add-NemesIISEvidence $iis $row $limit
+                    if ($row.TimeCreated -ge $Options.FollowUpSince) {
+                        $postCount++
+                        Add-NemesIISEvidence $post $row $limit
+                    }
+                }
+            }
+            $cache.Processes = @{
+                Recent = $recent.ToArray(); Count = $count
+                IIS = $iis.ToArray(); IISCount = $iisCount
+                Post = $post.ToArray(); PostCount = $postCount
+                MissingParent = $missingParent; MissingCommand = $missingCommand
+            }
+        }
+        $cache.Processes
+    }
+
+    Invoke-Check Updates {
+        $rows = @(Get-HotFix | Where-Object { $_.InstalledOn -ge $Options.PatchSince } |
+            Sort-Object InstalledOn -Descending | Select-Object HotFixID, Description, InstalledOn)
+        New-Outcome $rows 'Installation dates alone do not prove CVE protection. Verify the applicable .NET update, supersedence and restart state.' 'Review'
+    }
+    Invoke-Check Packages {
+        $rows = @(Get-WindowsPackage -Online | Where-Object { $_.PackageName -match 'NetFx|RollupFix' } |
+            Select-Object PackageName, PackageState)
+        New-Outcome $rows 'Compare installed package identities/states against updates applicable to this OS and .NET version.' 'Review'
+    }
+    Invoke-Check RecentUpdates {
+        New-Outcome @(Get-HotFix | Sort-Object InstalledOn -Descending |
+            Select-Object -First 15 HotFixID, InstalledOn) 'Latest 15 hotfix records; Get-HotFix may not list every .NET update.' 'Review'
+    }
+    Invoke-Check LogInventory {
+        $files = @(Get-Logs)
+        New-Outcome @($files | Select-Object FullName, Length, LastWriteTime) `
+            'Verify retention and each site log location. Empty files and gaps do not establish absence of compromise.' 'Review'
+    }
+    Invoke-Check Indicators {
+        $a = Get-Analysis
+        $state = 'Completed'; if ($a.IndicatorCount -gt 0) { $state = 'Review' }
+        New-Outcome $a.Indicators 'String matches are heuristic leads; no matches do not rule out compromise.' $state $a.IndicatorCount
+    }
+    Invoke-Check ResponseLines {
+        $a = Get-Analysis
+        $state = 'Completed'; if ($a.ResponseCount -gt 0) { $state = 'Review' }
+        New-Outcome $a.Responses 'Raw 500/401/403 matches can occur in non-status fields. Correlate with W3C status analysis.' $state $a.ResponseCount
+    }
+    Invoke-Check StatusSummary {
+        $a = Get-Analysis
+        $state = 'Completed'
+        if ($a.ParseIssues -gt 0 -or $a.StatusSummary.Count -eq 0) { $state = 'Warning' }
+        New-Outcome $a.StatusSummary "Status counts across all selected log files. $($a.ParseNote)" $state
+    }
+    Invoke-Check Status500 {
+        $a = Get-Analysis
+        $state = 'Completed'
+        if ($a.Error500Count -gt 0) { $state = 'Review' }
+        if ($a.ParseIssues -gt 0 -or $a.StatusSummary.Count -eq 0) { $state = 'Warning' }
+        New-Outcome $a.Errors500 "HTTP 500 requests are not by themselves proof of exploitation. $($a.ParseNote)" $state $a.Error500Count
+    }
+    Invoke-Check Status500Groups {
+        $a = Get-Analysis
+        $state = 'Completed'
+        if ($a.Error500Count -gt 0) { $state = 'Review' }
+        if ($a.ParseIssues -gt 0 -or $a.StatusSummary.Count -eq 0) { $state = 'Warning' }
+        New-Outcome $a.Groups500 "Grouped by method, URI stem and Win32 status. $($a.ParseNote)" $state
+    }
+    Invoke-Check WebFiles {
+        Get-IISInventory 'Sites'
+        Get-IISInventory 'VirtualDirectories'
+        Get-IISInventory 'Applications'
+        $roots = @($cache.Sites | ForEach-Object { $_.PhysicalPath }) +
+            @($cache.VirtualDirectories | ForEach-Object { $_.PhysicalPath }) +
+            @($cache.Applications | ForEach-Object { $_.PhysicalPath })
+        if (Test-Path -LiteralPath 'C:\inetpub' -PathType Container) { $roots += 'C:\inetpub' }
+        if ($roots.Count -eq 0) { throw 'No IIS physical roots found.' }
+        Get-WebFiles $roots
+    }
+    Invoke-Check Websites {
+        Get-IISInventory 'Sites'
+        $state = 'Completed'; if ($cache.Sites.Count -eq 0) { $state = 'Warning' }
+        New-Outcome $cache.Sites 'Review site paths; custom IIS log locations must be entered in the log path field.' $state
+    }
+    Invoke-Check VirtualDirectories {
+        Get-IISInventory 'VirtualDirectories'
+        New-Outcome $cache.VirtualDirectories 'Virtual directory inventory; associated application roots are also scanned for modified web files.'
+    }
+    Invoke-Check AdditionalFiles {
+        $defaults = @('C:\Program Files\Update Services\WebServices',
+            'C:\Program Files\Update Services\SelfUpdate', 'E:\WSUS\WsusContent')
+        $available = @($defaults | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+        $missing = @($defaults | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Container) })
+        $paths = $available + @($Options.AdditionalPaths)
+        if ($paths.Count -eq 0) {
+            New-Outcome @() 'No default WSUS directories present and no additional paths supplied. Check custom SCCM/WSUS content locations.' 'Warning'
+        }
+        else {
+            $outcome = Get-WebFiles $paths
+            if ($missing.Count -gt 0) {
+                $outcome.Summary += " Default paths not present (often normal on DPs): $($missing -join '; ')."
+                if ($outcome.Status -eq 'Completed') { $outcome.Status = 'Warning' }
+            }
+            $outcome
+        }
+    }
+    Invoke-Check RecentProcesses {
+        $p = Get-ProcessAnalysis
+        $state = 'Completed'; if ($p.Count -eq 0) { $state = 'Warning' }
+        New-Outcome $p.Recent 'Latest 10 event 4688 records in the selected window. No records may mean auditing is disabled or evidence has expired.' $state
+    }
+    Invoke-Check IISProcesses {
+        $p = Get-ProcessAnalysis
+        $state = 'Completed'; if ($p.IISCount -gt 0) { $state = 'Review' }
+        if ($p.Count -eq 0 -or $p.MissingParent -gt 0 -or $p.MissingCommand -gt 0) { $state = 'Warning' }
+        New-Outcome $p.IIS "IIS child processes require investigation. Missing parent fields=$($p.MissingParent); missing IIS command lines=$($p.MissingCommand). No matches do not rule out compromise." $state $p.IISCount
+    }
+    Invoke-Check Retention {
+        $rows = @(Get-NemesIISProcessEvents -Oldest -MaxEvents 1 | Select-Object TimeCreated, Id)
+        $state = 'Completed'
+        if ($rows.Count -eq 0 -or $rows[0].TimeCreated -gt $Options.EventSince) { $state = 'Warning' }
+        New-Outcome $rows 'Oldest retained 4688 event; a later date indicates incomplete evidence for the requested window, not necessarily continuous auditing.' $state
+    }
+    Invoke-Check PostPatchProcesses {
+        $p = Get-ProcessAnalysis
+        $state = 'Completed'; if ($p.PostCount -gt 0) { $state = 'Review' }
+        if ($p.Count -eq 0 -or $p.MissingParent -gt 0 -or $p.MissingCommand -gt 0) { $state = 'Warning' }
+        New-Outcome $p.Post "IIS child processes since $($Options.FollowUpSince.ToString('yyyy-MM-dd')); this date does not confirm when patching completed. Missing parent fields=$($p.MissingParent); missing IIS command lines=$($p.MissingCommand)." $state $p.PostCount
+    }
+}
