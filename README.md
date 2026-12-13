@@ -1,7 +1,7 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 0.2
+- **Version:** 0.3
 - **Release date:** 13 December 2026
 
 A read-only Windows PowerShell UI based on
@@ -26,12 +26,39 @@ GitHub account. No installer or SCCM console extension is required.
 
 | File | Purpose |
 | --- | --- |
+| [Start-NemesIIS.cmd](./Start-NemesIIS.cmd) | Recommended double-click launcher with administrator and download-trust prompts |
 | [NemesIIS.UI.ps1](./NemesIIS.UI.ps1) | Windows desktop application and report export |
 | [NemesIIS.Checks.ps1](./NemesIIS.Checks.ps1) | Shared read-only collection checks; keep beside the UI |
 | [NemesIIS.Tests.ps1](./NemesIIS.Tests.ps1) | Portable regression tests using mock server data |
 | [Original snippets](./snippets%20for%20testing%20and%20verifying%20against%20nemesiss%20CVE.ps1) | Niall Brady's original reference script |
 
 ## Start
+
+### Recommended: double-click launcher
+
+1. Download and **extract the complete ZIP**. Do not run it inside the ZIP.
+2. Open the extracted folder and double-click
+   **[Start-NemesIIS.cmd](./Start-NemesIIS.cmd)**.
+3. Approve the Windows administrator/UAC request using an authorized account.
+4. If prompted, review the listed downloaded files. Choose **Yes only if you
+   trust this copy**. Choose **No** to cancel without changing any file flags.
+5. The maximized checker opens. Leave the server as `localhost` for the current
+   machine, choose its role, and click **Run selected tests**.
+
+The launcher removes internet-origin flags only from its own downloaded
+launcher/UI/checks files, and only after approval. It does not unblock unrelated
+files, install certificates, or change execution policy, WinRM or IIS.
+Subsequent launches of the same approved copy do not need another download-trust
+prompt. A fresh downloaded ZIP may need approval again.
+
+Windows can still display its own download/SmartScreen warning before the
+launcher starts; follow your organization's approval process. If policy blocks
+the launcher or requires signed scripts, ask your administrator for an approved
+distribution. This project is unsigned: truly trusted-by-default distribution
+requires a code-signing certificate already trusted by Windows and your
+organization, not automatic self-trust.
+
+### Advanced: PowerShell console
 
 Keep [NemesIIS.UI.ps1](./NemesIIS.UI.ps1) and
 [NemesIIS.Checks.ps1](./NemesIIS.Checks.ps1) together. On Windows, open
@@ -167,6 +194,10 @@ run; they cannot be verified on a Linux workstation.
 
 Each published code update increments the application version.
 
+- **0.3 - 13 December 2026:** guided double-click launcher with explicit
+  download-trust consent and administrator approval; route direct UI launches
+  with blocked checks to the launcher; use "Niall" throughout About except
+  the Author line.
 - **0.2 - 13 December 2026:** start maximized; move author/version/help into
   About; snapshot and preformat evidence in the worker, removing serialization
   from the result-click handler; bound previews without discarding exported
@@ -180,7 +211,7 @@ Each published code update increments the application version.
 | --- | --- |
 | PowerShell 7 / STA error | Use `powershell.exe -NoProfile -STA`, not `pwsh`, for the UI. |
 | Script blocked by execution policy | Follow your organization's approval/signing policy; do not bypass security controls. |
-| `AuthorizationManager check failed` after the UI opens | Check the downloaded-file flags on both scripts. After reviewing/trusting them, use the two `Unblock-File` commands above and relaunch. If it persists, inspect `Get-ExecutionPolicy -List` and your signing requirements. |
+| `AuthorizationManager check failed` after the UI opens | Close the app and run `Start-NemesIIS.cmd` to review/approve the downloaded files. If it persists, inspect `Get-ExecutionPolicy -List` and your signing requirements. |
 | `WebAdministration` or `Get-WindowsPackage` unavailable | Confirm IIS management scripting tools and DISM PowerShell are installed on the target. |
 | Remote connection / Kerberos failure | Verify the hostname/FQDN, domain connectivity, existing WinRM configuration, firewall rules and account authorization. |
 | Security log access denied | Run with an account authorized to read that server's Security log. |

@@ -1,11 +1,11 @@
 # NemesIIS verification checks
 # Author: Niall Brady
-# Version: 0.2
+# Version: 0.3
 # Released: 2026-12-13
 
 Set-StrictMode -Version 2.0
 
-$script:NemesIISVersion = '0.2'
+$script:NemesIISVersion = '0.3'
 
 $script:NemesIISCheckNames = [ordered]@{
     Updates = 'Updates installed since patch release'

@@ -3,7 +3,7 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 0.2
+Version: 0.3
 Released: 2026-12-13
 Run in elevated Windows PowerShell 5.1 with -STA.
 #>
@@ -19,8 +19,23 @@ if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
 }
 
 $corePath = Join-Path $PSScriptRoot 'NemesIIS.Checks.ps1'
-. $corePath
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+if (-not (Test-Path -LiteralPath $corePath -PathType Leaf)) {
+    throw 'NemesIIS.Checks.ps1 is missing. Extract the complete ZIP and keep both scripts beside Start-NemesIIS.cmd.'
+}
+$coreStreams = @(Get-Item -LiteralPath $corePath -Stream * -ErrorAction Stop)
+if (@($coreStreams | Where-Object Stream -eq 'Zone.Identifier').Count -gt 0) {
+    $coreZone = Get-Content -LiteralPath $corePath -Stream Zone.Identifier -Raw -ErrorAction Stop
+    if ($coreZone -match '(?m)^ZoneId=(3|4)\s*$') {
+        $launcherPath = Join-Path $PSScriptRoot 'Start-NemesIIS.cmd'
+        if (-not (Test-Path -LiteralPath $launcherPath -PathType Leaf)) {
+            throw 'Downloaded files need approval. Extract the complete ZIP and use Start-NemesIIS.cmd to review and approve the required files.'
+        }
+        Start-Process -FilePath $launcherPath -WorkingDirectory $PSScriptRoot -ErrorAction Stop
+        return
+    }
+}
+. $corePath
 $microsoftUrl = 'https://support.microsoft.com/en-us/servicing/dotnetframework/microsoft-server/2022/2026/12/december-8-2026-5139776'
 $blogUrl = 'https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-servers-protection-against-nemesiis-cve-2026-142748/'
 
@@ -194,7 +209,7 @@ $workerScript = {
         $summary = "Unable to initialize checks from '$CorePath': $($_.Exception.Message)"
         if ($_.CategoryInfo.Category -eq 'SecurityError' -or
                 $_.Exception -is [System.Management.Automation.PSSecurityException]) {
-            $summary += ' The background worker cannot answer downloaded-file trust prompts. Close the app, review both scripts and, only if trusted, use Unblock-File on NemesIIS.UI.ps1 and NemesIIS.Checks.ps1. Follow organizational signing/execution policy; do not bypass it.'
+            $summary += ' The background worker cannot answer downloaded-file trust prompts. Close the app and use Start-NemesIIS.cmd to review and approve this download. Advanced users can use Unblock-File after reviewing both scripts. Follow organizational signing/execution policy; do not bypass it.'
         }
         [pscustomobject]@{
             Target = '(worker)'; Server = ''; Role = $Options.Role; CheckId = 'WorkerInitialization'
@@ -356,23 +371,23 @@ NemesIIS SCCM / IIS verification
 Author: Niall Brady
 Version: $script:NemesIISVersion | Released: 13 December 2026
 
-Help: Run from elevated Windows PowerShell 5.1 with both scripts in the same folder. Enter localhost or domain server names, choose a role label, confirm paths/dates, and run the selected checks. Select a result to see its evidence; export JSON for all retained rows. Evidence previews are capped at 64000 characters for responsiveness.
+Help: Extract the complete ZIP and double-click Start-NemesIIS.cmd. Approve the Windows administrator request, then review the download-trust prompt and choose Yes only if you trust the files. Enter localhost or domain server names, choose a role label, confirm paths/dates, and run the selected checks. Select a result to see its evidence; export JSON for all retained rows. Evidence previews are capped at 64000 characters for responsiveness.
 
 Read-only evidence collection. Findings are not a protection verdict or proof of compromise.
 
 CVE-2026-142748 is a .NET Framework remote code execution vulnerability, referred to as NemesIIS in the accompanying blog.
 
-Niall Brady's article describes unauthenticated exploitation of IIS / ASP.NET on .NET Framework through crafted HTTP request paths and reports active attacks. SCCM primary servers and distribution points hosting IIS should be assessed.
+Niall's article describes unauthenticated exploitation of IIS / ASP.NET on .NET Framework through crafted HTTP request paths and reports active attacks. SCCM primary servers and distribution points hosting IIS should be assessed.
 
 Microsoft's December 8, 2026 article KB5139776 covers .NET Framework 3.5, 4.8 and 4.8.1 on Windows Server 2022. It links to KB5137287 (3.5/4.8) and KB5137284 (3.5/4.8.1). Other Windows Server versions require their applicable updates; this app does not infer protection from a date or a single KB.
 
-Based on Niall Brady's SCCM verification snippets and windows-noob article. Collects update/package inventory, IIS logs and paths, modified web files, and Security event 4688 evidence for primary servers and distribution points.
+Based on Niall's SCCM verification snippets and windows-noob article. Collects update/package inventory, IIS logs and paths, modified web files, and Security event 4688 evidence for primary servers and distribution points.
 
 No exploits, patch installation or server configuration changes are performed. Review findings, patch applicability/supersedence, restart requirements and audit/log coverage. No matches do not prove the server is uncompromised.
 "@
     [void]$panel.Children.Add($text)
     foreach ($link in @(@{ Label = 'Open Microsoft update article'; Url = $microsoftUrl },
-            @{ Label = "Open Niall Brady's windows-noob article"; Url = $blogUrl })) {
+            @{ Label = "Open Niall's windows-noob article"; Url = $blogUrl })) {
         $button = New-Object Windows.Controls.Button
         $button.Content = $link.Label; $button.Tag = $link.Url
         $button.Margin = [Windows.Thickness]::new(0, 10, 0, 0); $button.Padding = [Windows.Thickness]::new(6)

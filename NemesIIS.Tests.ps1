@@ -139,6 +139,14 @@ bad row
     Assert-Equal $markup.DocumentElement.LocalName 'Window' 'UI XAML is well-formed XML'
     Assert-Equal $markup.DocumentElement.GetAttribute('WindowState') 'Maximized' 'Application starts maximized'
     Assert-True ($markup.DocumentElement.GetAttribute('Title') -notmatch 'Niall Brady') 'Author metadata moved out of window title'
+    $aboutNode = $ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+            $node.Expression.Extent.Text -eq '$controls.About' -and $node.Member.Value -eq 'Add_Click'
+    }, $true)
+    $aboutSource = $aboutNode.Extent.Text
+    Assert-Equal ([regex]::Matches($aboutSource, 'Niall Brady')).Count 1 'About uses the full name only on the Author line'
+    Assert-True ($aboutSource.Contains("Niall's article describes")) 'About uses casual article attribution'
     $workerAssignment = $ast.Find({
         param($node)
         $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$workerScript'
@@ -291,6 +299,94 @@ function Invoke-Command {
     }
     finally { $cancellation.Dispose() }
     Write-Output 'PASS: Nonblocking cancellation and retained partial results'
+
+    $launcherPath = Join-Path $PSScriptRoot 'Start-NemesIIS.cmd'
+    $launcherLines = Get-Content -LiteralPath $launcherPath
+    $commandLine = $launcherLines | Where-Object { $_ -match ' -Command "' }
+    Assert-True ($commandLine.Length -lt 8191) 'Launcher stays within Windows command-line length limit'
+    $commandText = $commandLine.Substring($commandLine.IndexOf(' -Command "') + 11)
+    $commandText = $commandText.Substring(0, $commandText.Length - 1)
+    $launchTokens = $null; $launchErrors = $null
+    $launchAst = [Management.Automation.Language.Parser]::ParseInput($commandText, [ref]$launchTokens, [ref]$launchErrors)
+    Assert-Equal $launchErrors.Count 0 'Launcher PowerShell command parses'
+    Assert-True ($commandText -notmatch 'Set-ExecutionPolicy|ExecutionPolicy\s+Bypass|ExecutionPolicy\s+Unrestricted') 'Launcher does not weaken execution policy'
+    $launchFunctions = $launchAst.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -in @('Get-NemesIISDownloadedFiles', 'Invoke-NemesIISLauncher')
+    }, $true)
+    & {
+        foreach ($definition in $launchFunctions) { . ([scriptblock]::Create($definition.Extent.Text)) }
+        $fixture = Join-Path $temp 'launcher-fixture'
+        [void](New-Item -ItemType Directory -Path $fixture)
+        $marker = Join-Path $fixture 'launched.txt'
+        $files = @('Start-NemesIIS.cmd', 'NemesIIS.UI.ps1', 'NemesIIS.Checks.ps1' |
+            ForEach-Object { Join-Path $fixture $_ })
+        'Fixture launcher' | Set-Content -LiteralPath $files[0]
+        "Set-Content -LiteralPath '$marker' -Value 'launched'" | Set-Content -LiteralPath $files[1]
+        'Fixture checks' | Set-Content -LiteralPath $files[2]
+        $flags = @{}; foreach ($file in $files) { $flags[$file] = 3 }
+        $unblocked = New-Object 'System.Collections.Generic.List[string]'
+        $decision = 'No'; $policy = 'RemoteSigned'; $signatureStatus = 'NotSigned'
+        function Get-ExecutionPolicy { $policy }
+        function Get-AuthenticodeSignature { param($FilePath) [pscustomobject]@{ Status = $signatureStatus } }
+        function Get-Item {
+            param($LiteralPath, $Stream, $ErrorAction)
+            [pscustomobject]@{ Stream = ':$DATA' }
+            if ($flags[$LiteralPath] -ge 0) { [pscustomobject]@{ Stream = 'Zone.Identifier' } }
+        }
+        function Get-Content {
+            param($LiteralPath, $Stream, [switch]$Raw, $ErrorAction)
+            'ZoneId=' + $flags[$LiteralPath]
+        }
+        function Show-NemesIISLaunchPrompt {
+            param($Message)
+            $script:launchPromptMessage = $Message
+            $script:launchPromptCount++
+            $decision
+        }
+        function Unblock-File {
+            param($LiteralPath, $ErrorAction)
+            $unblocked.Add($LiteralPath); $flags[$LiteralPath] = -1
+        }
+        $script:launchPromptCount = 0; $script:launchPromptMessage = ''
+        Invoke-NemesIISLauncher -Folder $fixture
+        Assert-Equal $unblocked.Count 0 'Declining trust leaves all file flags intact'
+        Assert-True (-not (Test-Path -LiteralPath $marker)) 'Declining trust does not run the app'
+        $decision = 'Yes'
+        Invoke-NemesIISLauncher -Folder $fixture
+        Assert-Equal $unblocked.Count 3 'Approval unblocks only the three required downloaded files'
+        foreach ($file in $files) {
+            Assert-True ($unblocked.Contains($file)) 'Every unblocked file belongs to the approved runtime file list'
+        }
+        Assert-True (Test-Path -LiteralPath $marker) 'Approval launches the app after successful unblocking'
+        Assert-True ($script:launchPromptMessage.Contains($files[2])) 'Consent identifies the exact checks file'
+        Assert-True ($script:launchPromptMessage -match 'No cancels without changing') 'Consent explains cancellation'
+        $countBefore = $script:launchPromptCount
+        Invoke-NemesIISLauncher -Folder $fixture
+        Assert-Equal $script:launchPromptCount $countBefore 'Approved copies do not prompt again'
+
+        foreach ($file in $files) { $flags[$file] = 2 }
+        Assert-Equal @(Get-NemesIISDownloadedFiles -Files $files).Count 0 'Local/intranet zone does not require downloaded-file consent'
+        foreach ($file in $files) { $flags[$file] = 3 }
+        foreach ($blockedPolicy in @('Restricted', 'AllSigned')) {
+            $policy = $blockedPolicy
+            $before = $unblocked.Count; $countBefore = $script:launchPromptCount
+            $errorMessage = ''
+            try { Invoke-NemesIISLauncher -Folder $fixture }
+            catch { $errorMessage = $_.Exception.Message }
+            Assert-True (-not [string]::IsNullOrWhiteSpace($errorMessage)) 'Policy restriction produces an explicit error'
+            Assert-Equal $unblocked.Count $before 'Policy restrictions do not unblock files'
+            Assert-Equal $script:launchPromptCount $countBefore 'Policy restrictions do not offer misleading trust approval'
+        }
+        $policy = 'RemoteSigned'
+        Remove-Item -LiteralPath $files[2]
+        $errorMessage = ''
+        try { Invoke-NemesIISLauncher -Folder $fixture }
+        catch { $errorMessage = $_.Exception.Message }
+        Assert-True ($errorMessage.Contains($files[2])) 'Incomplete ZIP identifies the missing required file'
+    }
+    Write-Output 'PASS: Launcher consent, exact-file unblocking, cancellation, policy restrictions and missing files'
     Write-Output 'All regression checks passed. Live WPF/IIS/DISM/Kerberos validation requires Windows.'
 }
 finally {
