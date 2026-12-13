@@ -1,8 +1,8 @@
 # NemesIIS SCCM / IIS verification
 
-**Author:** Niall Brady  
-**Version:** 0.1  
-**Release date:** 13 December 2026
+- **Author:** Niall Brady
+- **Version:** 0.2
+- **Release date:** 13 December 2026
 
 A read-only Windows PowerShell UI based on
 [the original snippets](./snippets%20for%20testing%20and%20verifying%20against%20nemesiss%20CVE.ps1).
@@ -85,12 +85,22 @@ Missing modules, access failures and unavailable paths are shown as errors.
    defaults when present, and your additional roots. Absent default WSUS paths
    are reported and are often normal on distribution points.
 5. Run all 17 checks (selected initially), or a subset. Collection runs in a
-   background PowerShell runspace; select rows to inspect evidence. Cancel
+   background PowerShell runspace; select rows to inspect prepared evidence. Cancel
    retains completed results and labels the report as partial. A new run
    replaces the previous results.
 6. Export a JSON report containing metadata, targets, options, run status,
    check summaries, counts and evidence. Reports may contain sensitive paths,
    client IPs, log content and process command lines; protect them appropriately.
+
+The app starts maximized. **About** contains the author, version, date, usage
+help, CVE information and article links.
+
+Evidence is converted to plain scalar records and formatted in the collection
+worker, not when you click a result. Dates in exported evidence use ISO 8601
+strings. To keep row selection responsive, the on-screen evidence preview is
+limited to 64,000 characters and explicitly marked when shortened. The JSON
+report still includes every retained evidence row up to your evidence-row
+limit; full matching counts are unchanged.
 
 ## Checks and interpretation
 
@@ -152,6 +162,17 @@ pwsh -NoProfile -File .\NemesIIS.Tests.ps1
 These validate collection logic without contacting or modifying servers. Real
 WPF rendering, IIS/DISM access and domain remoting require a Windows validation
 run; they cannot be verified on a Linux workstation.
+
+## Version history
+
+Each published code update increments the application version.
+
+- **0.2 - 13 December 2026:** start maximized; move author/version/help into
+  About; snapshot and preformat evidence in the worker, removing serialization
+  from the result-click handler; bound previews without discarding exported
+  evidence.
+- **0.1 - 13 December 2026:** initial application and follow-up clarification
+  of downloaded-file authorization errors.
 
 ## Troubleshooting
 

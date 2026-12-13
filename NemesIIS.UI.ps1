@@ -3,7 +3,7 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 0.1
+Version: 0.2
 Released: 2026-12-13
 Run in elevated Windows PowerShell 5.1 with -STA.
 #>
@@ -27,8 +27,9 @@ $blogUrl = 'https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="NemesIIS - SCCM / IIS verification | Niall Brady | v0.1 | 2026-12-13"
-        Width="1180" Height="850" MinWidth="950" MinHeight="730" WindowStartupLocation="CenterScreen"
+        Title="NemesIIS - SCCM / IIS verification"
+        Width="1180" Height="850" MinWidth="950" MinHeight="600" WindowStartupLocation="CenterScreen"
+        WindowState="Maximized"
         Background="#F3F5F8">
   <Grid Margin="16">
     <Grid.RowDefinitions>
@@ -37,9 +38,6 @@ $blogUrl = 'https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-
     </Grid.RowDefinitions>
     <StackPanel Grid.Row="0" Margin="0,0,0,12">
       <TextBlock Text="NemesIIS verification for SCCM / IIS" FontSize="25" FontWeight="SemiBold"/>
-      <TextBlock Text="Niall Brady  |  Version 0.1  |  13 December 2026" Margin="0,4,0,4"/>
-      <TextBlock Text="Read-only evidence collection. Findings are not a protection verdict or proof of compromise."
-                 Foreground="#8A3900" TextWrapping="Wrap"/>
     </StackPanel>
     <Grid Grid.Row="1">
       <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="3*"/></Grid.ColumnDefinitions>
@@ -79,7 +77,7 @@ $blogUrl = 'https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-
       <Button x:Name="Run" Content="Run selected tests" Padding="16,7" Margin="0,0,8,0"/>
       <Button x:Name="Cancel" Content="Cancel" Padding="16,7" Margin="0,0,8,0" IsEnabled="False"/>
       <Button x:Name="Export" Content="Export JSON report" Padding="16,7" Margin="0,0,8,0" IsEnabled="False"/>
-      <Button x:Name="About" Content="About / CVE information" Padding="16,7"/>
+      <Button x:Name="About" Content="About" Padding="16,7"/>
     </StackPanel>
     <Grid Grid.Row="3">
       <Grid.RowDefinitions><RowDefinition Height="3*"/><RowDefinition Height="8"/><RowDefinition Height="2*"/></Grid.RowDefinitions>
@@ -155,6 +153,7 @@ function Receive-Results {
             Target = '(worker)'; Server = ''; Role = ''; Check = 'Collection error'; CheckId = 'Worker'
             Status = 'Error'; Summary = $errorRecord.ToString(); Total = 0; Details = @(); Truncated = $false
             CheckedAt = (Get-Date).ToString('o'); Seconds = 0
+            EvidenceText = $errorRecord.ToString(); PreviewTruncated = $false
         })
         $state.ErrorsSeen++
     }
@@ -201,20 +200,21 @@ $workerScript = {
             Target = '(worker)'; Server = ''; Role = $Options.Role; CheckId = 'WorkerInitialization'
             Check = 'Load verification checks'; Status = 'Error'; Summary = $summary
             Total = 0; Details = @(); Truncated = $false; CheckedAt = (Get-Date).ToString('o'); Seconds = 0
+            EvidenceText = $summary; PreviewTruncated = $false
         }
         return
     }
     foreach ($target in $Targets) {
         try {
             if ($target -in @('localhost', '.', $env:COMPUTERNAME)) {
-                Invoke-NemesIISChecks -Options $Options | Select-Object *, @{ Name = 'Target'; Expression = { $target } }
+                Invoke-NemesIISChecks -Options $Options | ConvertTo-NemesIISViewResult -Target $target
             }
             else {
                 # Default domain authentication; no TrustedHosts or server configuration changes.
                 $sessionOptions = New-PSSessionOption -OpenTimeout 15000 -OperationTimeout 180000
                 Invoke-Command -ComputerName $target -Authentication Kerberos -SessionOption $sessionOptions `
                     -ScriptBlock $remote -ArgumentList $Options -ErrorAction Stop |
-                    Select-Object *, @{ Name = 'Target'; Expression = { $target } }
+                    ConvertTo-NemesIISViewResult -Target $target
             }
         }
         catch {
@@ -222,6 +222,7 @@ $workerScript = {
                 Target = $target; Server = $target; Role = $Options.Role; CheckId = 'Connection'
                 Check = 'Server collection / connection'; Status = 'Error'; Summary = $_.Exception.Message
                 Total = 0; Details = @(); Truncated = $false; CheckedAt = (Get-Date).ToString('o'); Seconds = 0
+                EvidenceText = $_.Exception.Message; PreviewTruncated = $false
             }
         }
     }
@@ -312,12 +313,13 @@ $controls.Cancel.Add_Click({
     catch { Show-AppError $_.Exception.Message }
 })
 $controls.Results.Add_SelectionChanged({
-    $row = $controls.Results.SelectedItem
-    if ($null -ne $row) {
-        $controls.Details.Text = "$($row.Target) | $($row.Check) | $($row.Status)`r`n$($row.Summary)`r`n" +
-            "Total: $($row.Total) | Evidence truncated: $($row.Truncated)`r`n`r`n" +
-            (ConvertTo-Json -InputObject @($row.Details) -Depth 8)
+    try {
+        $row = $controls.Results.SelectedItem
+        if ($null -ne $row) {
+            $controls.Details.Text = [string]$row.EvidenceText
+        }
     }
+    catch { Show-AppError $_.Exception.Message }
 })
 $controls.Export.Add_Click({
     $dialog = New-Object Microsoft.Win32.SaveFileDialog
@@ -327,12 +329,12 @@ $controls.Export.Add_Click({
         try {
             $report = [ordered]@{
                 Application = 'NemesIIS SCCM / IIS verification'; Author = 'Niall Brady'
-                Version = '0.1'; ReleaseDate = '2026-12-13'; CVE = 'CVE-2026-142748'
+                Version = $script:NemesIISVersion; ReleaseDate = '2026-12-13'; CVE = 'CVE-2026-142748'
                 MicrosoftArticle = $microsoftUrl; Blog = $blogUrl
                 RunStatus = $state.RunStatus; Started = $state.Started; Finished = $state.Finished
                 Targets = $state.Targets; Options = $state.Options
                 Disclaimer = 'Read-only heuristic evidence, not a protection verdict. Missing evidence and no matches do not rule out compromise.'
-                Results = @($state.Results)
+                Results = @($state.Results | Select-Object * -ExcludeProperty EvidenceText)
             }
             ConvertTo-Json -InputObject $report -Depth 12 |
                 Set-Content -LiteralPath $dialog.FileName -Encoding UTF8 -ErrorAction Stop
@@ -352,7 +354,11 @@ $controls.About.Add_Click({
     $text.Text = @"
 NemesIIS SCCM / IIS verification
 Author: Niall Brady
-Version: 0.1 | Released: 13 December 2026
+Version: $script:NemesIISVersion | Released: 13 December 2026
+
+Help: Run from elevated Windows PowerShell 5.1 with both scripts in the same folder. Enter localhost or domain server names, choose a role label, confirm paths/dates, and run the selected checks. Select a result to see its evidence; export JSON for all retained rows. Evidence previews are capped at 64000 characters for responsiveness.
+
+Read-only evidence collection. Findings are not a protection verdict or proof of compromise.
 
 CVE-2026-142748 is a .NET Framework remote code execution vulnerability, referred to as NemesIIS in the accompanying blog.
 

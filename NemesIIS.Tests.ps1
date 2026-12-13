@@ -137,6 +137,8 @@ bad row
     }, $true)
     [xml]$markup = $xamlAssignment.Right.Expression.Value
     Assert-Equal $markup.DocumentElement.LocalName 'Window' 'UI XAML is well-formed XML'
+    Assert-Equal $markup.DocumentElement.GetAttribute('WindowState') 'Maximized' 'Application starts maximized'
+    Assert-True ($markup.DocumentElement.GetAttribute('Title') -notmatch 'Niall Brady') 'Author metadata moved out of window title'
     $workerAssignment = $ast.Find({
         param($node)
         $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$workerScript'
@@ -156,12 +158,66 @@ bad row
         Assert-Equal $outputData.Count 2 'Background output includes selected checks'
         Assert-Equal $outputData[0].Target 'localhost' 'Worker associates results with requested server'
         Assert-True $outputData[0].Truncated 'Worker preserves evidence limit'
-        $report = @{ Version = '0.1'; RunStatus = 'Completed'; Options = $options; Results = @($outputData) }
+        Assert-True ($outputData[0].EvidenceText -match 'fixture.log') 'Worker prepares evidence before returning a selectable row'
+        $report = @{ Version = $script:NemesIISVersion; RunStatus = 'Completed'; Options = $options; Results = @($outputData) }
         $roundTrip = ConvertTo-Json -InputObject $report -Depth 12 | ConvertFrom-Json
         Assert-Equal $roundTrip.Results.Count 2 'JSON report preserves result array'
         Assert-Equal $roundTrip.Results[0].Details.Count 1 'JSON report preserves evidence'
     }
     finally { $pipeline.Dispose() }
+
+    $decoratedDate = [datetime]'2026-12-12'
+    $decoratedDate = Add-Member -InputObject $decoratedDate -MemberType ScriptProperty -Name UnsafeGetter `
+        -Value { throw 'An evidence date getter must not run on the UI thread.' } -PassThru
+    $largeDetails = @(for ($i = 0; $i -lt 500; $i++) {
+        [pscustomobject]@{ LineNumber = $i + 1; Line = ('x' * 2000); InstalledOn = $decoratedDate }
+    })
+    $largeResult = [pscustomobject]@{
+        Server = 'mock'; Role = 'Primary server'; CheckId = 'ResponseLines'; Check = 'HTTP response evidence'
+        Status = 'Review'; Summary = 'Large evidence fixture'; Total = 600; Details = $largeDetails
+        Truncated = $true; CheckedAt = '2026-12-13T20:00:00'; Seconds = 1.0
+    }
+    $viewResult = ConvertTo-NemesIISViewResult -Result $largeResult -Target 'localhost'
+    Assert-Equal $viewResult.Details.Count 500 'Preview cap does not discard retained evidence'
+    Assert-Equal $viewResult.Total 600 'Preview formatting does not change matching count'
+    Assert-True ($viewResult.Details[0].InstalledOn -is [string]) 'Decorated dates reduced to scalar ISO text'
+    Assert-True $viewResult.PreviewTruncated 'Large preview explicitly marked shortened'
+    Assert-True ($viewResult.EvidenceText.Length -le 64000) 'Preview enforces the exact character limit'
+    Assert-True ($viewResult.EvidenceText -match 'Export the JSON report') 'Shortened preview explains how to access full evidence'
+    $retained = ConvertTo-Json -InputObject $viewResult.Details -Depth 4 | ConvertFrom-Json
+    Assert-Equal $retained.Count 500 'All retained evidence survives JSON serialization'
+    Assert-Equal $retained[499].Line.Length 2000 'Final evidence row remains complete'
+    $largeResult.Details = @([pscustomobject]@{ PackageState = [DayOfWeek]::Friday; InstalledOn = $decoratedDate; Count = 3 })
+    $remotedResult = [Management.Automation.PSSerializer]::Deserialize(
+        [Management.Automation.PSSerializer]::Serialize($largeResult))
+    $remoteView = ConvertTo-NemesIISViewResult -Result $remotedResult -Target 'dp.example.test'
+    $remoteEvidence = ConvertTo-Json -InputObject $remoteView.Details -Depth 4 | ConvertFrom-Json
+    Assert-Equal $remoteEvidence[0].PackageState 'Friday' 'Remoted enums retain readable state names'
+    Assert-True ($remoteView.Details[0].InstalledOn -is [string]) 'Remoted dates remain scalar text'
+    Assert-Equal $remoteEvidence[0].Count 3 'Remoted numeric evidence remains scalar'
+    $selectionNode = $ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+            $node.Expression.Extent.Text -eq '$controls.Results' -and $node.Member.Value -eq 'Add_SelectionChanged'
+    }, $true)
+    $selectionHandler = $selectionNode.Arguments[0].ScriptBlock.GetScriptBlock()
+    $selectionRow = [pscustomobject]@{ EvidenceText = $viewResult.EvidenceText }
+    $selectionRow | Add-Member -MemberType ScriptProperty -Name Details -Value {
+        throw 'Result selection must not read or serialize raw evidence.'
+    }
+    $controls = @{
+        Results = [pscustomobject]@{ SelectedItem = $selectionRow }
+        Details = [pscustomobject]@{ Text = '' }
+    }
+    $selectionWatch = [Diagnostics.Stopwatch]::StartNew()
+    for ($i = 0; $i -lt 100; $i++) { & $selectionHandler }
+    $selectionWatch.Stop()
+    Assert-Equal $controls.Details.Text $viewResult.EvidenceText 'Actual selection handler displays prepared evidence'
+    Assert-True ($selectionWatch.ElapsedMilliseconds -lt 2000) '100 selections finish within two seconds without raw-evidence getters'
+    $controls.Results.SelectedItem = $null
+    & $selectionHandler
+    Assert-Equal $controls.Details.Text $viewResult.EvidenceText 'Clearing selection does not throw or erase evidence'
+    Write-Output "PASS: Bounded previews, complete evidence export and 100 result selections ($($selectionWatch.ElapsedMilliseconds) ms)"
 
     $remoteMocks = @'
 function New-PSSessionOption {

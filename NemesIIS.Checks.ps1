@@ -1,9 +1,11 @@
 # NemesIIS verification checks
 # Author: Niall Brady
-# Version: 0.1
+# Version: 0.2
 # Released: 2026-12-13
 
 Set-StrictMode -Version 2.0
+
+$script:NemesIISVersion = '0.2'
 
 $script:NemesIISCheckNames = [ordered]@{
     Updates = 'Updates installed since patch release'
@@ -23,6 +25,60 @@ $script:NemesIISCheckNames = [ordered]@{
     IISProcesses = 'Processes spawned by IIS'
     Retention = 'Oldest retained process creation event'
     PostPatchProcesses = 'Processes spawned by IIS since follow-up date'
+}
+
+function ConvertTo-NemesIISViewResult {
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipeline = $true, Mandatory = $true)]
+        [psobject]$Result,
+        [string]$Target
+    )
+    process {
+        # Snapshot scalar evidence in its originating runspace, before WPF sees it.
+        $details = @(foreach ($item in @($Result.Details)) {
+            $record = [ordered]@{}
+            foreach ($property in $item.PSObject.Properties) {
+                $value = $property.Value
+                if ($null -eq $value) { $record[$property.Name] = $null }
+                elseif ($value -is [datetime] -or $value -is [datetimeoffset]) {
+                    $record[$property.Name] = $value.ToString('o')
+                }
+                elseif ($value -is [string] -or $value -is [System.Enum] -or
+                        $value.PSObject.TypeNames -contains 'Deserialized.System.Enum') {
+                    $record[$property.Name] = [string]$value
+                }
+                elseif ($value.GetType().IsPrimitive -or $value -is [decimal]) {
+                    $record[$property.Name] = $value.PSObject.BaseObject
+                }
+                else {
+                    throw "Unsupported evidence value type '$($value.GetType().FullName)' in '$($property.Name)'."
+                }
+            }
+            [pscustomobject]$record
+        })
+        $preview = "$Target | $($Result.Check) | $($Result.Status)`r`n$($Result.Summary)`r`n" +
+            "Total: $($Result.Total) | Evidence truncated: $($Result.Truncated)`r`n`r`n"
+        if ($details.Count -eq 0) {
+            $preview += 'No evidence rows returned. Consult the status and summary; this is not a security pass.'
+        }
+        else {
+            $preview += ConvertTo-Json -InputObject $details -Depth 4
+        }
+        $previewTruncated = $preview.Length -gt 64000
+        if ($previewTruncated) {
+            $notice = "`r`n`r`n[Evidence preview shortened to 64000 characters. Export the JSON report to read all retained evidence.]"
+            $preview = $preview.Substring(0, 64000 - $notice.Length) + $notice
+        }
+        [pscustomobject]@{
+            Target = $Target; Server = [string]$Result.Server; Role = [string]$Result.Role
+            CheckId = [string]$Result.CheckId; Check = [string]$Result.Check; Status = [string]$Result.Status
+            Summary = [string]$Result.Summary; Total = [long]$Result.Total
+            Details = $details; Truncated = [bool]$Result.Truncated
+            CheckedAt = [string]$Result.CheckedAt; Seconds = [double]$Result.Seconds
+            EvidenceText = $preview; PreviewTruncated = $previewTruncated
+        }
+    }
 }
 
 function Add-NemesIISEvidence {
