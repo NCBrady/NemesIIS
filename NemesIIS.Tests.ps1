@@ -190,6 +190,31 @@ function Invoke-Command {
     finally { $remotePipeline.Dispose() }
     Write-Output 'PASS: UI XML, real background runspace, mocked remote dispatch and JSON evidence export'
 
+    $blockedFixture = Join-Path $temp 'blocked-checks.ps1'
+    "throw (New-Object System.Management.Automation.PSSecurityException 'AuthorizationManager check failed.')" |
+        Set-Content -LiteralPath $blockedFixture
+    foreach ($path in @((Join-Path $temp 'missing-checks.ps1'), $blockedFixture)) {
+        $initialization = [powershell]::Create()
+        try {
+            [void]$initialization.AddScript($worker.ToString()).AddArgument($path).
+                AddArgument(@('localhost')).AddArgument($options)
+            $rows = @($initialization.Invoke())
+            Assert-Equal $initialization.Streams.Error.Count 0 'Initialization failure reported as explicit result'
+            Assert-Equal $rows.Count 1 'Initialization failure emits one result and stops checks'
+            Assert-Equal $rows[0].Status 'Error' 'Initialization failure is not success-shaped'
+            Assert-Equal $rows[0].CheckId 'WorkerInitialization' 'Initialization failure distinguished from server connection'
+            if ($path -eq $blockedFixture) {
+                Assert-True ($rows[0].Summary -match 'Unblock-File') 'Authorization error includes downloaded-file remediation'
+                Assert-True ($rows[0].Summary -match 'do not bypass') 'Authorization remediation preserves security policy'
+            }
+            else {
+                Assert-True ($rows[0].Summary.Contains($path)) 'Missing companion error identifies the exact path'
+            }
+        }
+        finally { $initialization.Dispose() }
+    }
+    Write-Output 'PASS: Missing/unauthorized companion script errors are actionable and retained'
+
     $cancellation = [powershell]::Create()
     try {
         [void]$cancellation.AddScript("'partial'; Start-Sleep -Seconds 30")

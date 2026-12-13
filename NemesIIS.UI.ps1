@@ -186,9 +186,24 @@ function Complete-Run {
 $workerScript = {
     param($CorePath, $Targets, $Options)
     $ErrorActionPreference = 'Stop'
-    . $CorePath
-    $coreText = Get-Content -LiteralPath $CorePath -Raw
-    $remote = [scriptblock]::Create("param([hashtable]`$Options)`n" + $coreText + "`nInvoke-NemesIISChecks -Options `$Options")
+    try {
+        . $CorePath
+        $coreText = Get-Content -LiteralPath $CorePath -Raw
+        $remote = [scriptblock]::Create("param([hashtable]`$Options)`n" + $coreText + "`nInvoke-NemesIISChecks -Options `$Options")
+    }
+    catch {
+        $summary = "Unable to initialize checks from '$CorePath': $($_.Exception.Message)"
+        if ($_.CategoryInfo.Category -eq 'SecurityError' -or
+                $_.Exception -is [System.Management.Automation.PSSecurityException]) {
+            $summary += ' The background worker cannot answer downloaded-file trust prompts. Close the app, review both scripts and, only if trusted, use Unblock-File on NemesIIS.UI.ps1 and NemesIIS.Checks.ps1. Follow organizational signing/execution policy; do not bypass it.'
+        }
+        [pscustomobject]@{
+            Target = '(worker)'; Server = ''; Role = $Options.Role; CheckId = 'WorkerInitialization'
+            Check = 'Load verification checks'; Status = 'Error'; Summary = $summary
+            Total = 0; Details = @(); Truncated = $false; CheckedAt = (Get-Date).ToString('o'); Seconds = 0
+        }
+        return
+    }
     foreach ($target in $Targets) {
         try {
             if ($target -in @('localhost', '.', $env:COMPUTERNAME)) {

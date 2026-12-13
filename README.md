@@ -37,9 +37,26 @@ Keep [NemesIIS.UI.ps1](./NemesIIS.UI.ps1) and
 [NemesIIS.Checks.ps1](./NemesIIS.Checks.ps1) together. On Windows, open
 **Windows PowerShell 5.1 as administrator**, change to this directory and run:
 
+If Windows marked the downloaded scripts as originating from the internet,
+**review both scripts first**. Only if you trust them and organizational policy
+permits, remove their downloaded-file flags:
+
+```powershell
+Unblock-File -LiteralPath .\NemesIIS.UI.ps1
+Unblock-File -LiteralPath .\NemesIIS.Checks.ps1
+```
+
+Then launch:
+
 ```powershell
 powershell.exe -NoProfile -STA -File .\NemesIIS.UI.ps1
 ```
+
+Selecting **Run once** at a security prompt is not sufficient: the app loads
+the checks again in a background worker, which cannot answer trust prompts.
+This can produce `AuthorizationManager check failed` even when the UI opens.
+`Unblock-File` removes the files' internet-origin flag; it does not change
+execution policy or satisfy a policy requiring signed scripts.
 
 Follow your organization's script signing/execution policy; the application
 does not bypass it. PowerShell 7 and non-Windows GUI hosts are not supported.
@@ -142,6 +159,7 @@ run; they cannot be verified on a Linux workstation.
 | --- | --- |
 | PowerShell 7 / STA error | Use `powershell.exe -NoProfile -STA`, not `pwsh`, for the UI. |
 | Script blocked by execution policy | Follow your organization's approval/signing policy; do not bypass security controls. |
+| `AuthorizationManager check failed` after the UI opens | Check the downloaded-file flags on both scripts. After reviewing/trusting them, use the two `Unblock-File` commands above and relaunch. If it persists, inspect `Get-ExecutionPolicy -List` and your signing requirements. |
 | `WebAdministration` or `Get-WindowsPackage` unavailable | Confirm IIS management scripting tools and DISM PowerShell are installed on the target. |
 | Remote connection / Kerberos failure | Verify the hostname/FQDN, domain connectivity, existing WinRM configuration, firewall rules and account authorization. |
 | Security log access denied | Run with an account authorized to read that server's Security log. |
