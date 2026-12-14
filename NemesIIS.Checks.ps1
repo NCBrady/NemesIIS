@@ -1,11 +1,12 @@
 # NemesIIS verification checks
 # Author: Niall Brady
-# Version: 0.7
+# Version: 0.8
 # Released: 2026-12-14
 
 Set-StrictMode -Version 2.0
 
-$script:NemesIISVersion = '0.7'
+$script:NemesIISVersion = '0.8'
+$script:NemesIISIncidentGuidance = 'If compromise is suspected, investigate possible exposure of ASP.NET machine keys and other secrets. Patching does not invalidate stolen keys. Rotate compromised keys as part of incident remediation, accounting for application dependencies.'
 
 $script:NemesIISCheckNames = [ordered]@{
     PatchAssessment = 'CVE security update assessment'
@@ -252,8 +253,13 @@ function ConvertTo-NemesIISViewResult {
             }
             [pscustomobject]$record
         })
+        $investigationLead = $Result.CheckId -in @('Indicators', 'WebFiles', 'AdditionalFiles',
+            'IISProcesses', 'PostPatchProcesses') -and $Result.Total -gt 0 -and $Result.Status -ne 'Error'
         $preview = "$Target | $($Result.Check) | $($Result.Status)`r`n$($Result.Summary)`r`n" +
             "Total: $($Result.Total) | Evidence truncated: $($Result.Truncated)`r`n`r`n"
+        if ($investigationLead) {
+            $preview += "Investigation lead, not proof of compromise.`r`n$script:NemesIISIncidentGuidance`r`n`r`n"
+        }
         if ($details.Count -eq 0) {
             $preview += 'No evidence rows returned. Consult the status and summary; this is not a security pass.'
         }
@@ -271,7 +277,7 @@ function ConvertTo-NemesIISViewResult {
             Summary = [string]$Result.Summary; Total = [long]$Result.Total
             Details = $details; Truncated = [bool]$Result.Truncated
             CheckedAt = [string]$Result.CheckedAt; Seconds = [double]$Result.Seconds
-            EvidenceText = $preview; PreviewTruncated = $previewTruncated
+            EvidenceText = $preview; PreviewTruncated = $previewTruncated; InvestigationLead = $investigationLead
         }
     }
 }

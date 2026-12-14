@@ -343,6 +343,21 @@ bad row
     Assert-True ($markup.DocumentElement.GetAttribute('Title') -notmatch 'Niall Brady') 'Author metadata moved out of window title'
     $ns = New-Object System.Xml.XmlNamespaceManager($markup.NameTable)
     $ns.AddNamespace('w', 'http://schemas.microsoft.com/winfx/2006/xaml/presentation')
+    $ns.AddNamespace('x', 'http://schemas.microsoft.com/winfx/2006/xaml')
+    $versionLabel = $markup.SelectSingleNode("//w:TextBlock[@x:Name='VersionLabel']", $ns)
+    Assert-Equal $versionLabel.GetAttribute('Grid.Column') '1' 'Version occupies the right-hand status column'
+    Assert-Equal $versionLabel.GetAttribute('HorizontalAlignment') 'Right' 'Version is aligned to the bottom right'
+    Assert-Equal $versionLabel.GetAttribute('VerticalAlignment') 'Bottom' 'Version is aligned with the bottom edge'
+    $versionAssignment = $ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+            $node.Left.Extent.Text -eq '$controls.VersionLabel.Text'
+    }, $true)
+    Assert-True ($versionAssignment.Extent.Text.Contains('$script:NemesIISVersion')) 'Version label uses the shared version'
+    Assert-True ($null -ne $markup.SelectSingleNode("//w:Button[@x:Name='Incident']", $ns)) 'Incident guidance is always accessible'
+    $notice = $markup.SelectSingleNode("//w:TextBlock[@x:Name='IncidentNotice']", $ns)
+    Assert-Equal $notice.GetAttribute('Visibility') 'Collapsed' 'Investigation notice starts hidden'
+    Assert-True ($notice.GetAttribute('Text') -match 'not proof of compromise') 'Investigation notice does not claim compromise'
     $disclaimer = $markup.SelectSingleNode("//w:TextBlock[contains(@Text, 'Findings are evidence - not proof of protection or compromise.')]", $ns)
     Assert-True ($null -ne $disclaimer) 'Evidence disclaimer is visible on the main window'
     $statusColumn = $markup.SelectSingleNode("//w:DataGridTemplateColumn[@Header='Status']", $ns)
@@ -391,10 +406,67 @@ bad row
         Assert-Equal $outputData[0].Target 'localhost' 'Worker associates results with requested server'
         Assert-True $outputData[0].Truncated 'Worker preserves evidence limit'
         Assert-True ($outputData[0].EvidenceText -match 'fixture.log') 'Worker prepares evidence before returning a selectable row'
-        $report = @{ Version = $script:NemesIISVersion; RunStatus = 'Completed'; Options = $options; Results = @($outputData) }
-        $roundTrip = ConvertTo-Json -InputObject $report -Depth 12 | ConvertFrom-Json
+        Assert-True $outputData[0].InvestigationLead 'Positive indicator count is an investigation lead'
+        Assert-True ($outputData[0].EvidenceText.Contains($script:NemesIISIncidentGuidance)) 'Lead preview includes incident guidance'
+        foreach ($checkId in @('Indicators', 'WebFiles', 'AdditionalFiles', 'IISProcesses', 'PostPatchProcesses')) {
+            $fixture = $outputData[0].PSObject.Copy()
+            $fixture.CheckId = $checkId; $fixture.Status = 'Warning'; $fixture.Total = 1; $fixture.Details = @()
+            $converted = ConvertTo-NemesIISViewResult -Result $fixture -Target 'localhost'
+            Assert-True $converted.InvestigationLead "Positive $checkId result is a lead even when retained details are unavailable"
+            Assert-True ($converted.EvidenceText.Contains($script:NemesIISIncidentGuidance)) "Positive $checkId preview includes guidance"
+            Assert-Equal $converted.Status 'Warning' 'Guidance does not change the result status'
+            Assert-Equal $converted.Total 1 'Guidance does not change the result count'
+        }
+        foreach ($case in @(
+            @{ CheckId = 'Indicators'; Status = 'Review'; Total = 0 },
+            @{ CheckId = 'Indicators'; Status = 'Error'; Total = 1 },
+            @{ CheckId = 'PatchAssessment'; Status = 'Action required'; Total = 1 },
+            @{ CheckId = 'StatusSummary'; Status = 'Warning'; Total = 10 },
+            @{ CheckId = 'ResponseLines'; Status = 'Review'; Total = 10 }
+        )) {
+            $fixture = $outputData[0].PSObject.Copy()
+            $fixture.CheckId = $case.CheckId; $fixture.Status = $case.Status; $fixture.Total = $case.Total
+            $converted = ConvertTo-NemesIISViewResult -Result $fixture -Target 'localhost'
+            Assert-True (-not $converted.InvestigationLead) "$($case.CheckId) $($case.Status) is not an automatic compromise lead"
+            Assert-True (-not $converted.EvidenceText.Contains($script:NemesIISIncidentGuidance)) 'Non-lead preview does not suggest suspicion'
+        }
+        & {
+            $receiveNode = $ast.Find({
+                param($node)
+                $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Receive-Results'
+            }, $true)
+            $receive = $receiveNode.Body.GetScriptBlock()
+            $controls = @{ IncidentNotice = [pscustomobject]@{ Visibility = 'Collapsed' } }
+            $state = @{
+                Output = @($outputData[1], [pscustomobject]@{ Status = 'Error' })
+                Results = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
+                Seen = 0; ErrorsSeen = 0; Worker = [pscustomobject]@{ Streams = [pscustomobject]@{ Error = @() } }
+            }
+            & $receive
+            Assert-Equal $controls.IncidentNotice.Visibility 'Collapsed' 'Ordinary results and errors do not display the notice'
+            $state.Output += $outputData[0]
+            & $receive
+            Assert-Equal $state.Results.Count 3 'Receiving a lead does not add or remove results'
+            Assert-Equal $controls.IncidentNotice.Visibility 'Visible' 'Receiving a lead displays the notice'
+        }
+        $reportAssignment = $ast.Find({
+            param($node)
+            $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$report'
+        }, $true)
+        $roundTrip = & {
+            $microsoftUrl = 'https://example.test/microsoft'; $blogUrl = 'https://example.test/blog'
+            $state = @{
+                RunStatus = 'Completed'; Started = 'start'; Finished = 'finish'; Targets = @('localhost')
+                Options = $options; Results = $outputData
+            }
+            $report = & ([scriptblock]::Create($reportAssignment.Extent.Text + "`n" + '$report'))
+            ConvertTo-Json -InputObject $report -Depth 12 | ConvertFrom-Json
+        }
         Assert-Equal $roundTrip.Results.Count 2 'JSON report preserves result array'
         Assert-Equal $roundTrip.Results[0].Details.Count 1 'JSON report preserves evidence'
+        Assert-Equal $roundTrip.IncidentGuidance $script:NemesIISIncidentGuidance 'Actual JSON report includes incident guidance'
+        Assert-True $roundTrip.Results[0].InvestigationLead 'JSON report identifies investigation leads'
+        Assert-True ($null -eq $roundTrip.Results[0].PSObject.Properties['EvidenceText']) 'JSON export omits the preview only'
     }
     finally { $pipeline.Dispose() }
 

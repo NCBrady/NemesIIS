@@ -3,7 +3,7 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 0.7
+Version: 0.8
 Released: 2026-12-14
 Run in elevated Windows PowerShell 5.1 with -STA.
 #>
@@ -95,8 +95,12 @@ $blogUrl = 'https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-
         <Button x:Name="Run" Content="Run selected tests" Padding="16,7" Margin="0,0,8,0"/>
         <Button x:Name="Cancel" Content="Cancel" Padding="16,7" Margin="0,0,8,0" IsEnabled="False"/>
         <Button x:Name="Export" Content="Export JSON report" Padding="16,7" Margin="0,0,8,0" IsEnabled="False"/>
+        <Button x:Name="Incident" Content="Incident guidance" Padding="16,7" Margin="0,0,8,0"/>
         <Button x:Name="About" Content="About" Padding="16,7"/>
       </WrapPanel>
+      <TextBlock x:Name="IncidentNotice" Visibility="Collapsed" Margin="0,4,0,0"
+                 Text="Investigation lead detected - not proof of compromise. See Incident guidance."
+                 Foreground="#873900" FontWeight="SemiBold" TextWrapping="Wrap"/>
       <WrapPanel Margin="0,8,0,0">
         <TextBlock Text="Result colours: " FontWeight="SemiBold" VerticalAlignment="Center"/>
         <Border Background="#DDF4DF" BorderBrush="#36823B" BorderThickness="1" Padding="5,2" Margin="0,0,8,3">
@@ -163,22 +167,28 @@ $blogUrl = 'https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-
                FontFamily="Consolas" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"
                Text="Select a result to see its evidence and collection notes."/>
     </Grid>
-    <TextBlock x:Name="Status" Grid.Row="4" Text="Ready. Use an elevated account authorized to read the target servers."
-               TextWrapping="Wrap" Margin="0,10,0,0"/>
+    <Grid Grid.Row="4" Margin="0,10,0,0">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <TextBlock x:Name="Status" Grid.Column="0" Text="Ready. Use an elevated account authorized to read the target servers."
+                 TextWrapping="Wrap"/>
+      <TextBlock x:Name="VersionLabel" Grid.Column="1" FontWeight="SemiBold" Margin="16,0,0,0"
+                 HorizontalAlignment="Right" VerticalAlignment="Bottom"/>
+    </Grid>
   </Grid>
 </Window>
 '@
 $window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
 $controls = @{}
 foreach ($name in @('Servers', 'Role', 'LogPath', 'AdditionalPaths', 'PatchSince', 'FileSince',
-        'EventSince', 'FollowUpSince', 'DetailLimit', 'Checks', 'Run', 'Cancel', 'Export', 'About',
-        'Results', 'Details', 'Status')) {
+        'EventSince', 'FollowUpSince', 'DetailLimit', 'Checks', 'Run', 'Cancel', 'Export', 'Incident', 'About',
+        'Results', 'Details', 'Status', 'IncidentNotice', 'VersionLabel')) {
     $controls[$name] = $window.FindName($name)
 }
 $controls.PatchSince.SelectedDate = [datetime]'2026-12-08'
 $controls.FileSince.SelectedDate = [datetime]'2026-11-01'
 $controls.EventSince.SelectedDate = [datetime]'2026-11-01'
 $controls.FollowUpSince.SelectedDate = [datetime]'2026-12-09'
+$controls.VersionLabel.Text = "Version $script:NemesIISVersion"
 foreach ($entry in $script:NemesIISCheckNames.GetEnumerator()) {
     $box = New-Object Windows.Controls.CheckBox
     $box.Content = $entry.Value; $box.Tag = $entry.Key; $box.IsChecked = $true
@@ -211,7 +221,11 @@ function Set-Running {
 }
 function Receive-Results {
     while ($state.Seen -lt $state.Output.Count) {
-        $state.Results.Add($state.Output[$state.Seen])
+        $result = $state.Output[$state.Seen]
+        $state.Results.Add($result)
+        if ($result.PSObject.Properties['InvestigationLead'] -and $result.InvestigationLead) {
+            $controls.IncidentNotice.Visibility = 'Visible'
+        }
         $state.Seen++
     }
     while ($state.ErrorsSeen -lt $state.Worker.Streams.Error.Count) {
@@ -328,6 +342,7 @@ $controls.Run.Add_Click({
                 ForEach-Object { $_.Trim() } | Where-Object { $_ })
         }
         $state.Results.Clear(); $state.Seen = 0; $state.ErrorsSeen = 0
+        $controls.IncidentNotice.Visibility = 'Collapsed'
         $state.CancelRequested = $false; $state.StopHandle = $null
         $state.Options = $options; $state.Targets = $targets
         $state.Started = (Get-Date).ToString('o'); $state.Finished = $null; $state.RunStatus = 'Running'
@@ -388,6 +403,11 @@ $controls.Results.Add_SelectionChanged({
     }
     catch { Show-AppError $_.Exception.Message }
 })
+$controls.Incident.Add_Click({
+    [void][Windows.MessageBox]::Show($window,
+        "Investigation leads are not proof of compromise. No matches do not rule it out.`r`n`r`n$script:NemesIISIncidentGuidance`r`n`r`nCoordinate with your incident response team and application owners. This tool does not inspect machine-key configuration or rotate secrets; collected logs and command lines may contain sensitive data.",
+        'Incident guidance', 'OK', 'Information')
+})
 $controls.Export.Add_Click({
     $dialog = New-Object Microsoft.Win32.SaveFileDialog
     $dialog.Filter = 'JSON report (*.json)|*.json'
@@ -401,6 +421,7 @@ $controls.Export.Add_Click({
                 RunStatus = $state.RunStatus; Started = $state.Started; Finished = $state.Finished
                 Targets = $state.Targets; Options = $state.Options
                 Disclaimer = 'Read-only heuristic evidence, not a protection verdict. Missing evidence and no matches do not rule out compromise.'
+                IncidentGuidance = $script:NemesIISIncidentGuidance
                 Results = @($state.Results | Select-Object * -ExcludeProperty EvidenceText)
             }
             ConvertTo-Json -InputObject $report -Depth 12 |

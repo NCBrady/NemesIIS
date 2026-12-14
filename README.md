@@ -1,7 +1,7 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 0.7
+- **Version:** 0.8
 - **Release date:** 14 December 2026
 
 A read-only Windows PowerShell UI based on
@@ -124,8 +124,10 @@ Missing modules, access failures and unavailable paths are shown as errors.
    check summaries, counts and evidence. Reports may contain sensitive paths,
    client IPs, log content and process command lines; protect them appropriately.
 
-The app starts maximized. **About** contains the author, version, date, usage
-help, CVE information and article links.
+The app starts maximized. Its version appears in the lower-right corner.
+**About** contains the author, version, date, usage help, CVE information and
+article links. **Incident guidance** is available even when suspicion comes
+from sources outside the app.
 
 Evidence is converted to plain scalar records and formatted in the collection
 worker, not when you click a result. Dates in exported evidence use ISO 8601
@@ -233,6 +235,23 @@ not a protection verdict. `Get-HotFix` is not an exhaustive .NET update list.
 Verify applicable OS/.NET updates, installed package states, supersedence and
 required restarts. No findings do not rule out past or present compromise.
 
+### If compromise is suspected
+
+Investigate possible exposure of ASP.NET machine keys and other secrets.
+Patching does not invalidate stolen keys. Rotate compromised keys as part of
+incident remediation, accounting for application dependencies. Coordinate
+with your incident response team and application owners.
+
+When suspicious-string matches, recently modified web files, or IIS child
+processes are returned, the app displays an investigation-lead notice and
+shows this guidance with the corresponding evidence. These are heuristics,
+**not proof of compromise**, and missing or unselected checks do not rule it
+out. HTTP errors, patch warnings and collection errors alone do not trigger
+the notice. The guidance is always available via **Incident guidance** and in
+JSON reports. The app does not inspect machine-key configuration or deliberately
+collect or rotate keys; collected logs and command lines may contain sensitive
+data and must be protected.
+
 ## About / sources
 
 The About dialog includes the author, version, release date, a CVE summary,
@@ -262,6 +281,8 @@ on a Linux workstation.
 
 Each published code update increments the application version.
 
+- **0.8 - 14 December 2026:** display the version in the main window and add
+  incident guidance for investigation leads and externally suspected compromise.
 - **0.7 - 14 December 2026:** add a standalone IIS-server role label and compare
   last boot against identified CVE fix installation dates, preserving unknown
   results when evidence is insufficient.
