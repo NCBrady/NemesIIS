@@ -1,7 +1,7 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 0.6
+- **Version:** 0.7
 - **Release date:** 14 December 2026
 
 A read-only Windows PowerShell UI based on
@@ -45,7 +45,8 @@ account. No installer or SCCM console extension is required.
 4. If prompted, review the listed downloaded files. Choose **Yes only if you
    trust this copy**. Choose **No** to cancel without changing any file flags.
 5. The maximized checker opens. Leave the server as `localhost` for the current
-   machine, choose its role, and click **Run selected tests**.
+   machine, choose its role (including **IIS server** for standalone IIS), and
+   click **Run selected tests**.
 
 The launcher removes internet-origin flags only from its own downloaded
 launcher/UI/checks files, and only after approval. It does not unblock unrelated
@@ -100,9 +101,11 @@ Missing modules, access failures and unavailable paths are shown as errors.
    remoting with Kerberos and the signed-in user's credentials. Domain DNS,
    firewall access and an authorized remote account are required. The app
    does not enable WinRM, alter TrustedHosts, or support workgroup/IP targets.
-2. Choose a primary-server or distribution-point **label**. Both run the same
-   selected checks; this is not automatic SCCM role detection. Different
-   labels/configurations can be collected in separate runs.
+2. Choose a primary-server, distribution-point, combined, or IIS-server
+   **label**. All roles run the same selected checks; this is not automatic
+   SCCM/IIS role detection. Different labels/configurations can be collected
+   in separate runs. Standalone IIS servers can ignore the SCCM/WSUS-specific
+   paths when they do not apply.
 3. Confirm the target-server IIS log root and dates. Defaults match the snippets:
    updates since 8 December 2026, modified web files/process events since
    1 November 2026, and IIS follow-up process events since 9 December 2026.
@@ -146,7 +149,8 @@ one named-XML-field check, avoiding event-version-dependent property indexes.
 - **Yellow - Review:** evidence or inventory needs human assessment; not confirmed compromise.
 - **Yellow - Warning:** incomplete/missing evidence or a coverage caveat.
 - **Red - Action required:** an applicable known CVE-related update offer is not installed,
-  no post-release hotfix records exist, or assessment evidence could not be collected.
+  no post-release hotfix records exist, assessment evidence could not be collected,
+  or the last boot was before an identified CVE fix's installation date.
   Follow the result summary immediately; absent hotfix records alone do **not**
   prove the server is unpatched.
 - **Red - Error:** a check or connection failed; the message is preserved. It does not mean compromise.
@@ -188,6 +192,23 @@ changes the separate recent-hotfix inventory. Zero hotfixes is not proof of
 an unpatched server, as some .NET updates or images are not reflected there.
 Verify applicable .NET updates, supersedence and pending restarts before
 drawing a conclusion.
+
+When `Get-HotFix` identifies one of the known **individual .NET fix KBs** for
+the target's Windows Server 2016, 2019, 2022 or 2025 build, the assessment
+compares its latest recorded installation date with `LastBootUpTime` from
+`Win32_OperatingSystem` on that target. Offering KBs are not treated as
+installed fixes. The summary and evidence show the KB, installation date and
+last boot time:
+
+- A last boot on a **prior day** is flagged **Action required**. Follow your
+  maintenance process and check pending restart requirements.
+- A boot on a **later day** was observed after that known installation date,
+  but does not prove protection or exclude other pending restarts.
+- A boot on the **same day** is **UNKNOWN**: `Get-HotFix` supplies a date,
+  not a reliable installation time. Check deployment and restart history.
+- Missing dates, an unreadable boot time, unsupported builds, or no identified
+  known fix are **UNKNOWN**. Later superseding updates or .NET updates absent
+  from `Get-HotFix` cannot be dated by this check.
 
 The evidence limit defaults to 500 rows per check. Matching counts, status
 counts and grouped totals cover the full scan; exported/displayed evidence is
@@ -241,6 +262,9 @@ on a Linux workstation.
 
 Each published code update increments the application version.
 
+- **0.7 - 14 December 2026:** add a standalone IIS-server role label and compare
+  last boot against identified CVE fix installation dates, preserving unknown
+  results when evidence is insufficient.
 - **0.6 - 14 December 2026:** add a red actionable CVE update assessment for
   missing applicable updates, absent post-release hotfix records and scan
   errors. A negative scan remains unknown, not a protection verdict.

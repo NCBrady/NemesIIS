@@ -3,7 +3,7 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 0.6
+Version: 0.7
 Released: 2026-12-14
 Run in elevated Windows PowerShell 5.1 with -STA.
 #>
@@ -61,10 +61,10 @@ $blogUrl = 'https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-
       <StackPanel Grid.Column="0" Margin="0,0,14,0">
         <TextBlock Text="Servers (one hostname/FQDN per line; localhost runs locally)"/>
         <TextBox x:Name="Servers" Text="localhost" Height="68" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" Margin="0,4,0,6"/>
-        <TextBlock Text="Server role label (same checks for both roles)"/>
+        <TextBlock Text="Server role label (same checks for all roles)"/>
         <ComboBox x:Name="Role" SelectedIndex="0" Margin="0,4,0,6">
           <ComboBoxItem Content="Primary server"/><ComboBoxItem Content="Distribution point"/>
-          <ComboBoxItem Content="Primary server + distribution point"/>
+          <ComboBoxItem Content="Primary server + distribution point"/><ComboBoxItem Content="IIS server"/>
         </ComboBox>
         <TextBlock Text="IIS log root (on each target server)"/>
         <TextBox x:Name="LogPath" Text="C:\inetpub\logs\LogFiles" Margin="0,4,0,6"/>
@@ -429,7 +429,7 @@ Read-only evidence collection. Findings are not a protection verdict or proof of
 
 Result colours apply to each returned check: green means collection completed, not a security pass; yellow means review or a warning about evidence; red means action is required or collection failed, not confirmed compromise. Checks not selected, cancelled, or not returned have no result or colour.
 
-The CVE security update assessment searches the target's configured Windows Update source for known December 2026 .NET CVE update offers and checks whether any hotfix records are dated since December 8, 2026. An applicable uninstalled offer, absent recent hotfix records, or failed assessment requires immediate action. No match cannot establish protection; verify the applicable update and restart state with your administrator.
+The CVE security update assessment searches the target's configured Windows Update source for known December 2026 .NET CVE update offers and checks whether any hotfix records are dated since December 8, 2026. For an identified installed CVE fix, it compares the last boot with the installation date. Same-day installation and restart are inconclusive because the installation time is unavailable. Verify applicable updates, supersedence and pending restarts with your administrator.
 
 CVE-2026-142748 is a .NET Framework remote code execution vulnerability, referred to as NemesIIS in the accompanying blog.
 
@@ -437,7 +437,7 @@ Niall's article describes unauthenticated exploitation of IIS / ASP.NET on .NET 
 
 Microsoft's December 8, 2026 article KB5139776 covers .NET Framework 3.5, 4.8 and 4.8.1 on Windows Server 2022. It links to KB5137287 (3.5/4.8) and KB5137284 (3.5/4.8.1). Other Windows Server versions require their applicable updates; this app does not infer protection from a date or a single KB.
 
-Based on Niall's SCCM verification snippets and windows-noob article. Collects update/package inventory, IIS logs and paths, modified web files, and Security event 4688 evidence for primary servers and distribution points.
+Based on Niall's SCCM verification snippets and windows-noob article. Collects update/package inventory, IIS logs and paths, modified web files, and Security event 4688 evidence for primary servers, distribution points and standalone IIS servers.
 
 No exploits, patch installation or server configuration changes are performed. Review findings, patch applicability/supersedence, restart requirements and audit/log coverage. No matches do not prove the server is uncompromised.
 "@

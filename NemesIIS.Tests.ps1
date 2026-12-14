@@ -112,8 +112,27 @@ bad row
     function Get-HotFix {
         if ($script:hotfixMode -eq 'Error') { throw 'Mock hotfix inventory failure' }
         if ($script:hotfixMode -eq 'Empty') { return }
+        if ($script:hotfixMode -eq 'Offering') {
+            [pscustomobject]@{ HotFixID = 'KB5139776'; Description = 'Offering'; InstalledOn = [datetime]'2026-12-12' }
+            return
+        }
+        if ($script:hotfixMode -eq 'Undated') {
+            [pscustomobject]@{ HotFixID = 'KB5137287'; Description = 'Security Update'; InstalledOn = $null }
+            return
+        }
+        if ($script:hotfixMode -eq 'MixedDates') {
+            [pscustomobject]@{ HotFixID = 'KB5137284'; Description = 'Security Update'; InstalledOn = $null }
+        }
         [pscustomobject]@{ HotFixID = 'KB5137287'; Description = 'Security Update'; InstalledOn = [datetime]'2026-12-12' }
         [pscustomobject]@{ HotFixID = 'KB-old'; Description = 'Update'; InstalledOn = [datetime]'2026-11-01' }
+    }
+    function Get-CimInstance {
+        param($ClassName, $ErrorAction)
+        $script:cimCalls++
+        if ($script:bootMode -eq 'Error') { throw 'Mock CIM access denied' }
+        [pscustomobject]@{
+            BuildNumber = $script:osBuild; ProductType = $script:productType; LastBootUpTime = $script:lastBoot
+        }
     }
     function Get-NemesIISWindowsUpdateScan {
         if ($script:scanMode -eq 'Error') { throw 'Mock WSUS unavailable' }
@@ -151,6 +170,8 @@ bad row
         else { $script:events | Where-Object TimeCreated -ge $FilterHashtable.StartTime }
     }
     $script:eventFailure = ''; $script:hotfixMode = ''; $script:scanMode = ''
+    $script:bootMode = ''; $script:osBuild = '20348'; $script:productType = 3
+    $script:lastBoot = [datetime]'2026-12-13T08:00:00'; $script:cimCalls = 0
     $webFile = Join-Path $temp 'test.aspx'
     'Mock fixture, not a web shell' | Set-Content -LiteralPath $webFile
     (Get-Item -LiteralPath $webFile).LastWriteTime = [datetime]'2026-12-10'
@@ -202,8 +223,81 @@ bad row
     $assessment = @(Invoke-NemesIISChecks $options)[0]
     Assert-Equal $assessment.Status 'Warning' 'Unrelated update is not labelled a missing CVE fix'
     Assert-True ($assessment.Summary -match 'UNKNOWN') 'Empty CVE match cannot prove protection'
+    $script:scanMode = ''
+    $script:lastBoot = [datetime]'2026-12-10T18:00:00'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-Equal $assessment.Status 'Action required' 'Boot before identified fix installation is actionable'
+    Assert-True ($assessment.Summary -match 'NOT RESTARTED since KB5137287:.*2026-12-10.*2026-12-12') 'Restart result names boot, identified KB and install date'
+    $restartEvidence = @($assessment.Details | Where-Object Finding -eq 'Restart assessment')
+    Assert-Equal $restartEvidence.Count 1 'Restart assessment included in exported evidence'
+    Assert-Equal $restartEvidence[0].Identifier 'KB5137287' 'Restart evidence identifies the installed patch'
+    $script:lastBoot = [datetime]'2026-12-13T08:00:00'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-Equal $assessment.Status 'Warning' 'Boot after a known patch does not prove security'
+    Assert-True ($assessment.Summary -match 'Restart observed after KB5137287.*2026-12-12.*2026-12-13.*does not confirm protection') 'Later boot is reported with its limitations'
+    $script:scanMode = 'Missing'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-Equal $assessment.Status 'Action required' 'Restart observed does not override a missing update offer'
+    Assert-True ($assessment.Summary -match 'not installed: KB5137287') 'Conflicting update offer remains visible'
+    $script:scanMode = ''
+    $script:lastBoot = [datetime]'2026-12-12T23:59:00'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-Equal $assessment.Status 'Warning' 'Same-day boot and patch is inconclusive'
+    Assert-True ($assessment.Summary -match 'Restart UNKNOWN.*same day.*date only') 'Date-only ambiguity explained'
+    $script:lastBoot = [datetime]'2026-12-13T08:00:00'
+    $script:hotfixMode = 'MixedDates'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-True ($assessment.Summary -match 'Restart UNKNOWN.*has no usable installation date') 'Any undated identified fix prevents an after-all-fixes claim'
+    $script:hotfixMode = 'Undated'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-True ($assessment.Summary -match 'Restart UNKNOWN.*no installation date') 'Missing installation date remains unknown'
+    $script:hotfixMode = 'Offering'; $beforeCim = $script:cimCalls
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-True ($assessment.Summary -match 'Restart UNKNOWN.*did not identify an installed known CVE fix') 'Offering KB is not treated as an installed fix'
+    Assert-Equal $script:cimCalls $beforeCim 'No restart lookup is made without a known actual CVE fix'
+    $script:hotfixMode = ''; $script:osBuild = '17763'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-True ($assessment.Summary -match 'Restart UNKNOWN.*no known CVE fix for server build') 'KBs for a different server build do not count as installed fixes'
+    $script:osBuild = '99999'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-True ($assessment.Summary -match 'Restart UNKNOWN.*not covered') 'Unsupported builds do not yield a restart conclusion'
+    $script:osBuild = '20348'; $script:productType = 1
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-True ($assessment.Summary -match 'Restart UNKNOWN.*not covered') 'Windows client is not misidentified as a server'
+    $script:productType = 3; $script:bootMode = 'Error'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-True ($assessment.Summary -match 'Restart UNKNOWN.*Mock CIM access denied') 'Boot lookup errors are surfaced'
+    $script:bootMode = ''; $script:lastBoot = $null
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-True ($assessment.Summary -match 'Restart UNKNOWN.*LastBootUpTime is unavailable') 'Missing boot time is surfaced'
+    $script:lastBoot = [datetime]'2026-12-13T08:00:00'
+    foreach ($case in @(
+        @{ Build = '14393'; Kb = 'KB5137295' },
+        @{ Build = '17763'; Kb = 'KB5137289' },
+        @{ Build = '20348'; Kb = 'KB5137284' },
+        @{ Build = '26100'; Kb = 'KB5137282' }
+    )) {
+        $script:osBuild = $case.Build
+        $fixture = [pscustomobject]@{ HotFixID = $case.Kb; InstalledOn = [datetime]'2026-12-11' }
+        $restart = Get-NemesIISRestartAssessment -Hotfixes @($fixture)
+        Assert-True ($restart.Message -match "Restart observed after $($case.Kb)") "Known fix recognized for server build $($case.Build)"
+    }
+    $script:osBuild = '20348'
+    $script:lastBoot = [datetime]'2026-12-11T08:00:00'
+    $multiple = @(
+        [pscustomobject]@{ HotFixID = 'KB5137287'; InstalledOn = [datetime]'2026-12-10' },
+        [pscustomobject]@{ HotFixID = 'KB5137284'; InstalledOn = [datetime]'2026-12-12' }
+    )
+    $restart = Get-NemesIISRestartAssessment -Hotfixes $multiple
+    Assert-True ($restart.ActionRequired -and $restart.Identifier -eq 'KB5137284') 'Latest dated known fix controls restart assessment'
+    $script:lastBoot = [datetime]'2026-12-13T08:00:00'
+    $options.Role = 'IIS server'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-Equal $assessment.Role 'IIS server' 'Standalone IIS server label is retained in assessment results'
+    $options.Role = 'Distribution point'
     $options.DetailLimit = 1; $options.PatchSince = [datetime]'2026-12-08'
     $script:scanMode = ''
+    Write-Output 'PASS: Restart before, after and same-day, unavailable evidence and IIS server role'
     Write-Output 'PASS: CVE update assessment flags missing updates and incomplete evidence without false protection claims'
 
     $originalEvents = $script:events
@@ -245,6 +339,7 @@ bad row
     [xml]$markup = $xamlAssignment.Right.Expression.Value
     Assert-Equal $markup.DocumentElement.LocalName 'Window' 'UI XAML is well-formed XML'
     Assert-Equal $markup.DocumentElement.GetAttribute('WindowState') 'Maximized' 'Application starts maximized'
+    Assert-True ($null -ne $markup.SelectSingleNode("//*[local-name()='ComboBoxItem' and @Content='IIS server']")) 'Standalone IIS server role is available'
     Assert-True ($markup.DocumentElement.GetAttribute('Title') -notmatch 'Niall Brady') 'Author metadata moved out of window title'
     $ns = New-Object System.Xml.XmlNamespaceManager($markup.NameTable)
     $ns.AddNamespace('w', 'http://schemas.microsoft.com/winfx/2006/xaml/presentation')

@@ -1,11 +1,11 @@
 # NemesIIS verification checks
 # Author: Niall Brady
-# Version: 0.6
+# Version: 0.7
 # Released: 2026-12-14
 
 Set-StrictMode -Version 2.0
 
-$script:NemesIISVersion = '0.6'
+$script:NemesIISVersion = '0.7'
 
 $script:NemesIISCheckNames = [ordered]@{
     PatchAssessment = 'CVE security update assessment'
@@ -50,6 +50,88 @@ function Get-NemesIISWindowsUpdateScan {
     }
 }
 
+function Get-NemesIISRestartAssessment {
+    param([object[]]$Hotfixes)
+
+    $knownFixes = @{
+        '14393' = @('KB5134786', 'KB5137295')
+        '17763' = @('KB5137290', 'KB5137289')
+        '20348' = @('KB5137287', 'KB5137284')
+        '26100' = @('KB5137282')
+    }
+    $candidateIds = @($knownFixes.Values | ForEach-Object { $_ })
+    $candidates = @($Hotfixes | Where-Object { $candidateIds -contains $_.HotFixID })
+    if ($candidates.Count -eq 0) {
+        return [pscustomobject]@{
+            ActionRequired = $false; Message = 'Restart UNKNOWN: Get-HotFix did not identify an installed known CVE fix; an installed superseding update may not be listed.'
+            Identifier = ''; Value = ''; Notes = 'Verify the applicable update and restart history independently.'
+        }
+    }
+    try {
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        $build = [string]$os.BuildNumber
+        if ([int]$os.ProductType -notin @(2, 3) -or -not $knownFixes.ContainsKey($build)) {
+            return [pscustomobject]@{
+                ActionRequired = $false; Message = "Restart UNKNOWN: Windows product/build $($os.ProductType)/$build is not covered by the known server update mapping."
+                Identifier = ''; Value = ''; Notes = 'Verify applicable CVE fixes and restart history independently.'
+            }
+        }
+        $installed = @($candidates | Where-Object { $knownFixes[$build] -contains $_.HotFixID })
+        if ($installed.Count -eq 0) {
+            return [pscustomobject]@{
+                ActionRequired = $false; Message = "Restart UNKNOWN: no known CVE fix for server build $build was identified in Get-HotFix."
+                Identifier = ''; Value = ''; Notes = 'Other releases and superseding updates require independent verification.'
+            }
+        }
+        $dated = @($installed | Where-Object { $null -ne $_.InstalledOn } | Sort-Object InstalledOn -Descending)
+        if ($dated.Count -eq 0) {
+            return [pscustomobject]@{
+                ActionRequired = $false; Message = 'Restart UNKNOWN: the identified CVE update has no installation date.'
+                Identifier = (($installed | ForEach-Object { $_.HotFixID }) -join ', '); Value = ''
+                Notes = 'Get-HotFix did not supply a usable installation date.'
+            }
+        }
+        $latest = $dated[0]
+        $installDate = ([datetime]$latest.InstalledOn).Date
+        if ($null -eq $os.LastBootUpTime) { throw 'LastBootUpTime is unavailable.' }
+        $boot = [datetime]$os.LastBootUpTime
+        $today = (Get-Date).Date
+        if ($boot -gt (Get-Date) -or $installDate -gt $today -or $installDate -lt [datetime]'2026-12-08') {
+            throw 'The boot or installation date is outside the expected range; check the server clock and update record.'
+        }
+        $stamp = $boot.ToString('yyyy-MM-dd HH:mm:ss')
+        $date = $installDate.ToString('yyyy-MM-dd')
+        $notes = "Get-HotFix installation date=$date (date only); last boot=$stamp (target local time). Check other applicable updates and pending restarts."
+        if ($boot.Date -lt $installDate) {
+            return [pscustomobject]@{
+                ActionRequired = $true
+                Message = "NOT RESTARTED since $($latest.HotFixID): last boot $stamp was before installation date $date. Verify the restart requirement and follow your maintenance process."
+                Identifier = $latest.HotFixID; Value = $stamp; Notes = $notes
+            }
+        }
+        if ($boot.Date -eq $installDate -or $dated.Count -ne $installed.Count) {
+            $reason = 'A boot and installation on the same day cannot be ordered because Get-HotFix supplies a date only.'
+            if ($dated.Count -ne $installed.Count) { $reason = 'At least one identified CVE fix has no usable installation date.' }
+            return [pscustomobject]@{
+                ActionRequired = $false
+                Message = "Restart UNKNOWN: $($latest.HotFixID) installation date $date; last boot $stamp. $reason"
+                Identifier = $latest.HotFixID; Value = $stamp; Notes = "$notes $reason"
+            }
+        }
+        [pscustomobject]@{
+            ActionRequired = $false
+            Message = "Restart observed after $($latest.HotFixID) installation date $date; last boot $stamp. This does not confirm protection or rule out other pending restarts."
+            Identifier = $latest.HotFixID; Value = $stamp; Notes = $notes
+        }
+    }
+    catch {
+        [pscustomobject]@{
+            ActionRequired = $false; Message = "Restart UNKNOWN: $($_.Exception.Message)"
+            Identifier = ''; Value = ''; Notes = 'Verify boot time, patch installation and pending restarts independently.'
+        }
+    }
+}
+
 function Get-NemesIISPatchAssessment {
     $patchSince = [datetime]'2026-12-08'
     # Microsoft December 2026 .NET CVE fixes and their server offering KBs.
@@ -59,9 +141,11 @@ function Get-NemesIISPatchAssessment {
     $hotfixError = $null
     $scanError = $null
     $hotfixes = @()
+    $allHotfixes = @()
     $matches = @()
     try {
-        $hotfixes = @(Get-HotFix -ErrorAction Stop | Where-Object { $_.InstalledOn -ge $PatchSince })
+        $allHotfixes = @(Get-HotFix -ErrorAction Stop)
+        $hotfixes = @($allHotfixes | Where-Object { $null -ne $_.InstalledOn -and $_.InstalledOn -ge $PatchSince })
         $evidence.Add([pscustomobject]@{
             Source = 'Get-HotFix'; Finding = 'Recent hotfix records'; Identifier = ''
             Value = [string]$hotfixes.Count; Notes = "Installed on or after $($PatchSince.ToString('yyyy-MM-dd')); not exhaustive for .NET updates."
@@ -122,6 +206,19 @@ function Get-NemesIISPatchAssessment {
         $summary += ' A configured WSUS/update source may omit updates; no match does not establish protection.'
     }
     if ($hotfixError) { $summary += " Hotfix inventory failed: $hotfixError." }
+    if ($hotfixError) {
+        $restart = [pscustomobject]@{
+            ActionRequired = $false; Message = 'Restart UNKNOWN: installed CVE update inventory failed.'
+            Identifier = ''; Value = ''; Notes = $hotfixError
+        }
+    }
+    else { $restart = Get-NemesIISRestartAssessment -Hotfixes $allHotfixes }
+    if ($restart.ActionRequired) { $status = 'Action required' }
+    $summary = "$($restart.Message) $summary"
+    $evidence.Add([pscustomobject]@{
+        Source = 'Get-HotFix / Win32_OperatingSystem'; Finding = 'Restart assessment'
+        Identifier = $restart.Identifier; Value = $restart.Value; Notes = $restart.Notes
+    })
     [pscustomobject]@{ Status = $status; Summary = $summary; Details = $evidence.ToArray() }
 }
 
