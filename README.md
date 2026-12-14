@@ -1,7 +1,7 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 0.4
+- **Version:** 0.5
 - **Release date:** 14 December 2026
 
 A read-only Windows PowerShell UI based on
@@ -165,7 +165,8 @@ are reported rather than interpreted as zero errors. Raw HTTP response matches
 can also match non-status fields. Process analysis uses named XML fields and
 reports missing parent/command-line evidence. Event 4688 collection depends on
 process creation auditing; command lines require the corresponding audit
-policy. The oldest retained event cannot establish continuous audit coverage.
+policy. Empty event fields are preserved as missing evidence, not treated as
+parser errors. The oldest retained event cannot establish continuous audit coverage.
 
 **This app neither exploits the CVE nor installs patches.** Update dates,
 HTTP errors, recently modified web files and IIS child processes are evidence,
@@ -201,6 +202,8 @@ run; they cannot be verified on a Linux workstation.
 
 Each published code update increments the application version.
 
+- **0.5 - 14 December 2026:** fix process event parsing when named XML data
+  fields are empty; continue reporting missing process evidence as a warning.
 - **0.4 - 14 December 2026:** restore the prominent evidence disclaimer and
   add labelled per-result green/yellow/red collection status indicators.
 - **0.3 - 13 December 2026:** guided double-click launcher with explicit
@@ -225,6 +228,7 @@ Each published code update increments the application version.
 | Remote connection / Kerberos failure | Verify the hostname/FQDN, domain connectivity, existing WinRM configuration, firewall rules and account authorization. |
 | Security log access denied | Run with an account authorized to read that server's Security log. |
 | No process creation events or command lines | Check event 4688 auditing, command-line audit policy, requested dates and retention; no records do not mean no compromise. |
+| Web directory is unavailable | The web-file scan could not access an IIS physical root shown in the error. Check whether that site, application or virtual-directory path exists and is accessible on the target; the scan is incomplete until resolved. |
 | No IIS logs found | Verify each site's logging configuration and target-server log location. |
 | Evidence truncated | Increase the evidence limit or rerun a narrower collection; full matching counts are still shown. |
 

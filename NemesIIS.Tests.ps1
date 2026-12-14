@@ -52,7 +52,7 @@ bad row
     Assert-Equal $b.StatusSummary.Count 0 'Missing header not treated as parsed success'
 
     $script:events = @(
-        (New-TestEvent ([datetime]'2026-12-10') '<Data Name="CommandLine">cmd /c whoami</Data><Data Name="NewProcessName">C:\Windows\cmd.exe</Data><Data Name="ParentProcessName">C:\Windows\System32\inetsrv\w3wp.exe</Data>'),
+        (New-TestEvent ([datetime]'2026-12-10') '<Data Name="TokenElevationType"/><Data Name="CommandLine">cmd /c whoami</Data><Data Name="NewProcessName">C:\Windows\cmd.exe</Data><Data Name="ParentProcessName">C:\Windows\System32\inetsrv\w3wp.exe</Data>'),
         (New-TestEvent ([datetime]'2026-11-10') '<Data Name="NewProcessName">C:\Windows\cmd.exe</Data><Data Name="CreatorProcessName">C:\Windows\System32\inetsrv\w3wp.exe</Data>'),
         (New-TestEvent ([datetime]'2026-11-02') '<Data Name="NewProcessName">C:\Windows\notepad.exe</Data>')
     )
@@ -60,6 +60,18 @@ bad row
     Assert-Equal $eventRow.CommandLine 'cmd /c whoami' 'XML fields used rather than positional property indexes'
     Assert-True ((ConvertFrom-NemesIISEvent $script:events[1]).ParentProcess -match 'w3wp.exe$') 'CreatorProcessName fallback'
     Assert-True ($null -eq (ConvertFrom-NemesIISEvent $script:events[2]).ParentProcess) 'Missing parent retained as unavailable evidence'
+    $emptyFields = New-TestEvent ([datetime]'2026-12-10') '<Data Name="CommandLine"></Data><Data Name="ParentProcessName"/><Data Name="CreatorProcessName">C:\Windows\System32\inetsrv\w3wp.exe</Data><Data Name="NewProcessName">C:\Windows\cmd.exe</Data>'
+    $emptyFields.Xml = $emptyFields.Xml.Replace('<Event>', '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">')
+    $emptyRow = ConvertFrom-NemesIISEvent $emptyFields
+    Assert-Equal $emptyRow.CommandLine '' 'Empty command line remains visibly unavailable'
+    Assert-True ($emptyRow.ParentProcess -match 'w3wp.exe$') 'Empty parent uses creator fallback with default event namespace'
+    Assert-Equal $emptyRow.NewProcess 'C:\Windows\cmd.exe' 'Other fields survive empty named XML elements'
+    foreach ($invalidData in @('', '<Data>value without a name</Data>')) {
+        $errorMessage = ''
+        try { [void](ConvertFrom-NemesIISEvent (New-TestEvent ([datetime]'2026-12-10') $invalidData)) }
+        catch { $errorMessage = $_.Exception.Message }
+        Assert-True ($errorMessage -match 'process event contains') 'Malformed event data is reported rather than silently ignored'
+    }
     Write-Output 'PASS: Named XML event fields and missing evidence'
 
     function Get-HotFix {
@@ -111,6 +123,19 @@ bad row
     Assert-Equal ($results | Where-Object CheckId -eq 'Retention').Status 'Warning' 'Retention gap exposed'
     Assert-Equal ($results | Where-Object CheckId -eq 'WebFiles').Total 1 'Overlapping IIS roots do not duplicate file evidence'
     Write-Output 'PASS: All 17 checks, date windows, incomplete evidence and no false protection verdict'
+
+    $originalEvents = $script:events
+    $script:events = @($emptyFields)
+    $options.CheckIds = @('RecentProcesses', 'IISProcesses', 'PostPatchProcesses')
+    $processResults = @(Invoke-NemesIISChecks $options)
+    Assert-Equal $processResults.Count 3 'All affected process checks return results'
+    Assert-Equal @($processResults | Where-Object Status -eq 'Error').Count 0 'Empty event XML values do not abort process checks'
+    Assert-Equal ($processResults | Where-Object CheckId -eq 'IISProcesses').Total 1 'IIS process detected with empty XML fields'
+    Assert-Equal ($processResults | Where-Object CheckId -eq 'IISProcesses').Status 'Warning' 'Empty IIS command line remains an evidence warning'
+    Assert-True (($processResults | Where-Object CheckId -eq 'IISProcesses').Summary -match 'missing IIS command lines=1') 'Missing command line count retained'
+    Assert-Equal ($processResults | Where-Object CheckId -eq 'PostPatchProcesses').Total 1 'Follow-up check retains the IIS process'
+    $script:events = $originalEvents
+    Write-Output 'PASS: Empty event fields do not abort process checks or hide missing evidence'
 
     $options.CheckIds = @('IISProcesses', 'Retention')
     $script:eventFailure = 'Empty'

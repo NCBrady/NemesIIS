@@ -1,11 +1,11 @@
 # NemesIIS verification checks
 # Author: Niall Brady
-# Version: 0.4
+# Version: 0.5
 # Released: 2026-12-14
 
 Set-StrictMode -Version 2.0
 
-$script:NemesIISVersion = '0.4'
+$script:NemesIISVersion = '0.5'
 
 $script:NemesIISCheckNames = [ordered]@{
     Updates = 'Updates installed since patch release'
@@ -184,7 +184,13 @@ function ConvertFrom-NemesIISEvent {
     param([object]$Event)
     [xml]$xml = $Event.ToXml()
     $data = @{}
-    foreach ($item in $xml.Event.EventData.Data) { $data[[string]$item.Name] = [string]$item.'#text' }
+    $nodes = $xml.SelectNodes("/*[local-name()='Event']/*[local-name()='EventData']/*[local-name()='Data']")
+    if ($nodes.Count -eq 0) { throw 'A process event contains no EventData Data fields.' }
+    foreach ($item in $nodes) {
+        $name = $item.GetAttribute('Name')
+        if (-not $name) { throw 'A process event contains a Data element without a Name attribute.' }
+        $data[$name] = $item.InnerText
+    }
     $parent = $data['ParentProcessName']
     if (-not $parent) { $parent = $data['CreatorProcessName'] }
     [pscustomobject]@{
