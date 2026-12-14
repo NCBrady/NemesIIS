@@ -1,12 +1,14 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 0.5
+- **Version:** 0.6
 - **Release date:** 14 December 2026
 
 A read-only Windows PowerShell UI based on
 [the original snippets](./snippets%20for%20testing%20and%20verifying%20against%20nemesiss%20CVE.ps1).
-The original script is unchanged.
+The original script is unchanged. The update assessment performs a Windows
+Update scan, which can contact the configured service and refresh its cache;
+the application does not install updates or change update configuration.
 
 ## Download
 
@@ -111,7 +113,7 @@ Missing modules, access failures and unavailable paths are shown as errors.
    and virtual-directory roots, `C:\inetpub` when present, the original WSUS
    defaults when present, and your additional roots. Absent default WSUS paths
    are reported and are often normal on distribution points.
-5. Run all 17 checks (selected initially), or a subset. Collection runs in a
+5. Run all 18 checks (selected initially), or a subset. Collection runs in a
    background PowerShell runspace; select rows to inspect prepared evidence. Cancel
    retains completed results and labels the report as partial. A new run
    replaces the previous results.
@@ -131,7 +133,8 @@ limit; full matching counts are unchanged.
 
 ## Checks and interpretation
 
-All snippet operations are represented: three update/package inventories;
+All snippet operations are represented, plus a CVE security update assessment:
+three update/package inventories;
 log inventory and suspicious strings; raw 500/401/403 matches; W3C status
 counts, 500 details and grouped requests; modified web files; websites and
 virtual directories; additional WSUS roots; latest ten 4688 events; IIS child
@@ -142,6 +145,10 @@ one named-XML-field check, avoiding event-version-dependent property indexes.
 - **Green - Completed:** collection completed; not a security pass.
 - **Yellow - Review:** evidence or inventory needs human assessment; not confirmed compromise.
 - **Yellow - Warning:** incomplete/missing evidence or a coverage caveat.
+- **Red - Action required:** an applicable known CVE-related update offer is not installed,
+  no post-release hotfix records exist, or assessment evidence could not be collected.
+  Follow the result summary immediately; absent hotfix records alone do **not**
+  prove the server is unpatched.
 - **Red - Error:** a check or connection failed; the message is preserved. It does not mean compromise.
 
 The colour appears alongside the status text for each returned result, with a
@@ -150,6 +157,37 @@ the server is protected or compromised. Unselected checks and checks that
 did not return a result (for example after cancellation) have no colour;
 no overall protection verdict is calculated. Multiple servers produce
 separate results for each selected check.
+
+### CVE security update assessment
+
+The assessment requests an applicable-update scan from the target's configured
+Windows Update Agent service (which may be WSUS). The scan may contact that
+service and update Windows Update metadata/cache; it does not install updates
+or change the configured service. This can take time and may fail if the
+service is unavailable, inaccessible, or restricted. Failures are reported as
+**Action required**, with the underlying error; they are not treated as a
+successful scan.
+
+The scan flags applicable uninstalled updates whose KBs match Microsoft's
+December 2026 .NET CVE fixes for Windows Server 2016, 2019, 2022 and 2025
+(KB5134786, KB5137295, KB5137290, KB5137289, KB5137287, KB5137284 and
+KB5137282), as well as offering KBs KB5139772 and KB5139776. It includes
+hidden updates and uses the configured service's supersedence decisions.
+Offering KBs select version-specific .NET fixes and are not themselves expected
+to appear as installed updates; confirm the actual applicable .NET update.
+This list is not a comprehensive or automatically updated supersedence catalog.
+Other Windows releases, later replacement updates and missing/unsynchronized
+WSUS approvals may not be represented. **No match is always UNKNOWN, never a
+patched verdict.** Check the target against the
+[Microsoft Security Update Guide](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748).
+
+Independently, if `Get-HotFix` returns no records since 8 December 2026, the
+assessment displays **Action required** to prompt immediate verification.
+This date is fixed to the CVE update release; the UI's configurable date only
+changes the separate recent-hotfix inventory. Zero hotfixes is not proof of
+an unpatched server, as some .NET updates or images are not reflected there.
+Verify applicable .NET updates, supersedence and pending restarts before
+drawing a conclusion.
 
 The evidence limit defaults to 500 rows per check. Matching counts, status
 counts and grouped totals cover the full scan; exported/displayed evidence is
@@ -194,14 +232,18 @@ Run the portable, mocked regression checks with:
 pwsh -NoProfile -File .\NemesIIS.Tests.ps1
 ```
 
-These validate collection logic without contacting or modifying servers. Real
-WPF rendering, IIS/DISM access and domain remoting require a Windows validation
-run; they cannot be verified on a Linux workstation.
+These validate collection logic using mocked update results, without contacting
+or modifying servers. Real WPF rendering, Windows Update Agent scans, IIS/DISM
+access and domain remoting require Windows validation; they cannot be verified
+on a Linux workstation.
 
 ## Version history
 
 Each published code update increments the application version.
 
+- **0.6 - 14 December 2026:** add a red actionable CVE update assessment for
+  missing applicable updates, absent post-release hotfix records and scan
+  errors. A negative scan remains unknown, not a protection verdict.
 - **0.5 - 14 December 2026:** fix process event parsing when named XML data
   fields are empty; continue reporting missing process evidence as a warning.
 - **0.4 - 14 December 2026:** restore the prominent evidence disclaimer and
@@ -227,6 +269,7 @@ Each published code update increments the application version.
 | `WebAdministration` or `Get-WindowsPackage` unavailable | Confirm IIS management scripting tools and DISM PowerShell are installed on the target. |
 | Remote connection / Kerberos failure | Verify the hostname/FQDN, domain connectivity, existing WinRM configuration, firewall rules and account authorization. |
 | Security log access denied | Run with an account authorized to read that server's Security log. |
+| CVE assessment says scan failed or status unknown | Verify Windows Update service/connectivity and the configured WSUS approvals on the target. Independently check the Security Update Guide and restart state; never treat an empty scan as proof of protection. |
 | No process creation events or command lines | Check event 4688 auditing, command-line audit policy, requested dates and retention; no records do not mean no compromise. |
 | Web directory is unavailable | The web-file scan could not access an IIS physical root shown in the error. Check whether that site, application or virtual-directory path exists and is accessible on the target; the scan is incomplete until resolved. |
 | No IIS logs found | Verify each site's logging configuration and target-server log location. |

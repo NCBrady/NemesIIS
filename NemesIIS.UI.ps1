@@ -3,7 +3,7 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 0.5
+Version: 0.6
 Released: 2026-12-14
 Run in elevated Windows PowerShell 5.1 with -STA.
 #>
@@ -106,7 +106,7 @@ $blogUrl = 'https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-
           <TextBlock Text="Yellow: Review / Warning" Foreground="#523B00"/>
         </Border>
         <Border Background="#FBDDDD" BorderBrush="#A32F2F" BorderThickness="1" Padding="5,2" Margin="0,0,8,3">
-          <TextBlock Text="Red: Collection error" Foreground="#641515"/>
+          <TextBlock Text="Red: Action required / Error" Foreground="#641515"/>
         </Border>
       </WrapPanel>
     </StackPanel>
@@ -117,7 +117,7 @@ $blogUrl = 'https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-
         <DataGrid.Columns>
           <DataGridTextColumn Header="Server" Binding="{Binding Target}" Width="150"/>
           <DataGridTextColumn Header="Check" Binding="{Binding Check}" Width="250"/>
-          <DataGridTemplateColumn Header="Status" Width="100" SortMemberPath="Status">
+          <DataGridTemplateColumn Header="Status" Width="130" SortMemberPath="Status">
             <DataGridTemplateColumn.CellTemplate>
               <DataTemplate>
                 <Border Padding="5,2" BorderThickness="1">
@@ -139,6 +139,10 @@ $blogUrl = 'https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-
                           <Setter Property="BorderBrush" Value="#9B7000"/>
                         </DataTrigger>
                         <DataTrigger Binding="{Binding Status}" Value="Error">
+                          <Setter Property="Background" Value="#FBDDDD"/>
+                          <Setter Property="BorderBrush" Value="#A32F2F"/>
+                        </DataTrigger>
+                        <DataTrigger Binding="{Binding Status}" Value="Action required">
                           <Setter Property="Background" Value="#FBDDDD"/>
                           <Setter Property="BorderBrush" Value="#A32F2F"/>
                         </DataTrigger>
@@ -423,7 +427,9 @@ Help: Extract the complete ZIP and double-click Start-NemesIIS.cmd. Approve the 
 
 Read-only evidence collection. Findings are not a protection verdict or proof of compromise.
 
-Result colours apply to each returned check: green means collection completed, not a security pass; yellow means review or a warning about evidence; red means collection failed, not confirmed compromise. Checks not selected, cancelled, or not returned have no result or colour.
+Result colours apply to each returned check: green means collection completed, not a security pass; yellow means review or a warning about evidence; red means action is required or collection failed, not confirmed compromise. Checks not selected, cancelled, or not returned have no result or colour.
+
+The CVE security update assessment searches the target's configured Windows Update source for known December 2026 .NET CVE update offers and checks whether any hotfix records are dated since December 8, 2026. An applicable uninstalled offer, absent recent hotfix records, or failed assessment requires immediate action. No match cannot establish protection; verify the applicable update and restart state with your administrator.
 
 CVE-2026-142748 is a .NET Framework remote code execution vulnerability, referred to as NemesIIS in the accompanying blog.
 

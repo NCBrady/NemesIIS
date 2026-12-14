@@ -74,9 +74,61 @@ bad row
     }
     Write-Output 'PASS: Named XML event fields and missing evidence'
 
+    $realUpdateScan = ${function:Get-NemesIISWindowsUpdateScan}
+    & {
+        $update = [pscustomobject]@{
+            KBArticleIDs = @('5137287'); Title = '.NET security update'; IsHidden = $true
+            Identity = [pscustomobject]@{ UpdateID = 'mock-update-id' }
+        }
+        $searchResult = [pscustomobject]@{ ResultCode = 2; Updates = @($update) }
+        $searcher = [pscustomobject]@{
+            IncludePotentiallySupersededUpdates = $true; ServerSelection = 1
+            Result = $searchResult; Criteria = ''
+        }
+        $searcher | Add-Member -MemberType ScriptMethod -Name Search -Value {
+            param($criteria) $this.Criteria = $criteria; $this.Result
+        }
+        $session = [pscustomobject]@{ Searcher = $searcher }
+        $session | Add-Member -MemberType ScriptMethod -Name CreateUpdateSearcher -Value { $this.Searcher }
+        function New-Object {
+            param($ComObject, $ErrorAction)
+            if ($ComObject -ne 'Microsoft.Update.Session') { throw 'Unexpected COM object' }
+            $session
+        }
+        $scan = & $realUpdateScan
+        Assert-True ($searcher.Criteria -match 'IsHidden=0.*IsHidden=1') 'Windows Update scan includes both visible and hidden updates'
+        Assert-True (-not $searcher.IncludePotentiallySupersededUpdates) 'Windows Update scan avoids potentially superseded updates'
+        Assert-Equal $scan.Updates.Count 1 'Windows Update scan collects applicable results'
+        Assert-Equal $scan.Updates[0].KbIds[0] '5137287' 'Windows Update scan retains KB identifier'
+        Assert-True $scan.Updates[0].Hidden 'Windows Update scan retains hidden state'
+        Assert-True ($scan.Source -match 'ServerSelection=1') 'Windows Update source selection is recorded'
+        $searchResult.ResultCode = 3
+        $errorMessage = ''
+        try { [void](& $realUpdateScan) } catch { $errorMessage = $_.Exception.Message }
+        Assert-True ($errorMessage -match 'result code 3') 'Partial Windows Update scan is an explicit failure'
+    }
+    Write-Output 'PASS: Windows Update query, hidden updates, result details and partial failure handling'
+
     function Get-HotFix {
+        if ($script:hotfixMode -eq 'Error') { throw 'Mock hotfix inventory failure' }
+        if ($script:hotfixMode -eq 'Empty') { return }
         [pscustomobject]@{ HotFixID = 'KB5137287'; Description = 'Security Update'; InstalledOn = [datetime]'2026-12-12' }
         [pscustomobject]@{ HotFixID = 'KB-old'; Description = 'Update'; InstalledOn = [datetime]'2026-11-01' }
+    }
+    function Get-NemesIISWindowsUpdateScan {
+        if ($script:scanMode -eq 'Error') { throw 'Mock WSUS unavailable' }
+        $updates = @()
+        if ($script:scanMode -eq 'Missing') {
+            $updates = @([pscustomobject]@{
+                KbIds = @('5137287'); Title = '.NET update'; Hidden = $true; UpdateId = 'test-update-id'
+            })
+        }
+        if ($script:scanMode -eq 'Unrelated') {
+            $updates = @([pscustomobject]@{
+                KbIds = @('1234567'); Title = 'Unrelated update'; Hidden = $false; UpdateId = 'unrelated-id'
+            })
+        }
+        [pscustomobject]@{ Source = 'Mock configured WSUS'; Updates = $updates }
     }
     function Get-WindowsPackage {
         param([switch]$Online)
@@ -98,7 +150,7 @@ bad row
         if ($Oldest) { $script:events | Sort-Object TimeCreated | Select-Object -First 1 }
         else { $script:events | Where-Object TimeCreated -ge $FilterHashtable.StartTime }
     }
-    $script:eventFailure = ''
+    $script:eventFailure = ''; $script:hotfixMode = ''; $script:scanMode = ''
     $webFile = Join-Path $temp 'test.aspx'
     'Mock fixture, not a web shell' | Set-Content -LiteralPath $webFile
     (Get-Item -LiteralPath $webFile).LastWriteTime = [datetime]'2026-12-10'
@@ -109,7 +161,7 @@ bad row
         EventSince = [datetime]'2026-11-01'; FollowUpSince = [datetime]'2026-12-09'
     }
     $results = @(Invoke-NemesIISChecks $options)
-    Assert-Equal $results.Count 17 'Every snippet operation represented by selected checks'
+    Assert-Equal $results.Count 18 'All snippet operations and the CVE assessment are represented'
     Assert-Equal @($results | Where-Object Status -eq 'Error').Count 0 'All checks execute with mocked server APIs'
     $updates = $results | Where-Object CheckId -eq 'Updates'
     Assert-Equal $updates.Total 1 'Patch date filters inventory'
@@ -122,7 +174,37 @@ bad row
     Assert-Equal ($results | Where-Object CheckId -eq 'PostPatchProcesses').Total 1 'Follow-up event date applied'
     Assert-Equal ($results | Where-Object CheckId -eq 'Retention').Status 'Warning' 'Retention gap exposed'
     Assert-Equal ($results | Where-Object CheckId -eq 'WebFiles').Total 1 'Overlapping IIS roots do not duplicate file evidence'
-    Write-Output 'PASS: All 17 checks, date windows, incomplete evidence and no false protection verdict'
+    Assert-Equal ($results | Where-Object CheckId -eq 'PatchAssessment').Status 'Warning' 'Empty update scan never claims protection'
+    Write-Output 'PASS: All 18 checks, date windows, incomplete evidence and no false protection verdict'
+
+    $options.CheckIds = @('PatchAssessment')
+    $options.PatchSince = [datetime]'2020-01-01'
+    $script:hotfixMode = 'Empty'; $script:scanMode = ''
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-Equal $assessment.Status 'Action required' 'Zero post-release hotfix records is actionable'
+    Assert-True ($assessment.Summary -match '2026-12-08.*UNKNOWN.*not confirmed unpatched') 'No hotfixes never proves the server is unpatched; date is fixed'
+    $script:hotfixMode = ''; $script:scanMode = 'Missing'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-Equal $assessment.Status 'Action required' 'Applicable known CVE update reported missing is actionable despite unrelated hotfixes'
+    Assert-True ($assessment.Summary -match 'not installed: KB5137287') 'Missing update KB is visible even with a one-row evidence limit'
+    $options.DetailLimit = 5
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-True (@($assessment.Details | Where-Object { $_.Identifier -eq 'KB5137287' -and $_.Notes -match 'Hidden=True' }).Count -eq 1) 'Missing hidden update KB retained as evidence'
+    $script:scanMode = 'Error'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-Equal $assessment.Status 'Action required' 'WSUS scan failure is actionable'
+    Assert-True ($assessment.Summary -match 'Mock WSUS unavailable') 'WSUS error is surfaced'
+    $script:hotfixMode = 'Error'; $script:scanMode = ''
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-Equal $assessment.Status 'Action required' 'Hotfix inventory failure is actionable'
+    Assert-True ($assessment.Summary -match 'Mock hotfix inventory failure') 'Hotfix failure is surfaced'
+    $script:hotfixMode = ''; $script:scanMode = 'Unrelated'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-Equal $assessment.Status 'Warning' 'Unrelated update is not labelled a missing CVE fix'
+    Assert-True ($assessment.Summary -match 'UNKNOWN') 'Empty CVE match cannot prove protection'
+    $options.DetailLimit = 1; $options.PatchSince = [datetime]'2026-12-08'
+    $script:scanMode = ''
+    Write-Output 'PASS: CVE update assessment flags missing updates and incomplete evidence without false protection claims'
 
     $originalEvents = $script:events
     $script:events = @($emptyFields)
@@ -174,7 +256,8 @@ bad row
         @{ Status = 'Completed'; Background = '#DDF4DF' },
         @{ Status = 'Review'; Background = '#FFF1BC' },
         @{ Status = 'Warning'; Background = '#FFF1BC' },
-        @{ Status = 'Error'; Background = '#FBDDDD' }
+        @{ Status = 'Error'; Background = '#FBDDDD' },
+        @{ Status = 'Action required'; Background = '#FBDDDD' }
     )) {
         $trigger = $statusColumn.SelectSingleNode(".//w:DataTrigger[@Value='$($case.Status)']", $ns)
         Assert-True ($null -ne $trigger) "Status $($case.Status) has a visual indicator"

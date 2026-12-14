@@ -1,13 +1,14 @@
 # NemesIIS verification checks
 # Author: Niall Brady
-# Version: 0.5
+# Version: 0.6
 # Released: 2026-12-14
 
 Set-StrictMode -Version 2.0
 
-$script:NemesIISVersion = '0.5'
+$script:NemesIISVersion = '0.6'
 
 $script:NemesIISCheckNames = [ordered]@{
+    PatchAssessment = 'CVE security update assessment'
     Updates = 'Updates installed since patch release'
     Packages = '.NET and rollup package inventory'
     RecentUpdates = 'Last 15 installed updates'
@@ -25,6 +26,103 @@ $script:NemesIISCheckNames = [ordered]@{
     IISProcesses = 'Processes spawned by IIS'
     Retention = 'Oldest retained process creation event'
     PostPatchProcesses = 'Processes spawned by IIS since follow-up date'
+}
+
+function Get-NemesIISWindowsUpdateScan {
+    $session = New-Object -ComObject Microsoft.Update.Session -ErrorAction Stop
+    $searcher = $session.CreateUpdateSearcher()
+    $searcher.IncludePotentiallySupersededUpdates = $false
+    $result = $searcher.Search("(IsInstalled=0 and Type='Software' and IsHidden=0) or (IsInstalled=0 and Type='Software' and IsHidden=1)")
+    if ([int]$result.ResultCode -ne 2) {
+        throw "Windows Update search did not complete successfully (result code $($result.ResultCode))."
+    }
+    $updates = @(foreach ($update in $result.Updates) {
+        [pscustomobject]@{
+            KbIds = @($update.KBArticleIDs | ForEach-Object { [string]$_ })
+            Title = [string]$update.Title
+            Hidden = [bool]$update.IsHidden
+            UpdateId = [string]$update.Identity.UpdateID
+        }
+    })
+    [pscustomobject]@{
+        Source = "Windows Update Agent configured service (ServerSelection=$([int]$searcher.ServerSelection))"
+        Updates = $updates
+    }
+}
+
+function Get-NemesIISPatchAssessment {
+    $patchSince = [datetime]'2026-12-08'
+    # Microsoft December 2026 .NET CVE fixes and their server offering KBs.
+    $cveKbs = @('5134786', '5137295', '5137290', '5137289', '5139772',
+        '5137287', '5137284', '5139776', '5137282')
+    $evidence = New-Object 'System.Collections.Generic.List[object]'
+    $hotfixError = $null
+    $scanError = $null
+    $hotfixes = @()
+    $matches = @()
+    try {
+        $hotfixes = @(Get-HotFix -ErrorAction Stop | Where-Object { $_.InstalledOn -ge $PatchSince })
+        $evidence.Add([pscustomobject]@{
+            Source = 'Get-HotFix'; Finding = 'Recent hotfix records'; Identifier = ''
+            Value = [string]$hotfixes.Count; Notes = "Installed on or after $($PatchSince.ToString('yyyy-MM-dd')); not exhaustive for .NET updates."
+        })
+    }
+    catch {
+        $hotfixError = $_.Exception.Message
+        $evidence.Add([pscustomobject]@{
+            Source = 'Get-HotFix'; Finding = 'Inventory error'; Identifier = ''; Value = ''; Notes = $hotfixError
+        })
+    }
+    try {
+        $scan = Get-NemesIISWindowsUpdateScan
+        $matches = @(foreach ($update in $scan.Updates) {
+            $matchedKbs = @($update.KbIds | Where-Object { $cveKbs -contains ($_ -replace '^KB', '') })
+            if ($matchedKbs.Count -gt 0) {
+                [pscustomobject]@{
+                    Source = $scan.Source; Finding = 'Applicable update offer reported not installed'
+                    Identifier = (($matchedKbs | ForEach-Object { 'KB' + ($_ -replace '^KB', '') }) -join ', ')
+                    Value = $update.Title
+                    Notes = "Hidden=$($update.Hidden); Update ID=$($update.UpdateId). Confirm applicability and supersedence with your update administrator."
+                }
+            }
+        })
+        foreach ($match in $matches) { $evidence.Add($match) }
+        $evidence.Add([pscustomobject]@{
+            Source = $scan.Source; Finding = 'Search completed'; Identifier = ''
+            Value = [string]$matches.Count
+            Notes = 'Matches only known December 2026 server .NET CVE update KBs and offering KBs; absence does not prove protection.'
+        })
+    }
+    catch {
+        $scanError = $_.Exception.Message
+        $evidence.Add([pscustomobject]@{
+            Source = 'Windows Update Agent'; Finding = 'Search error'; Identifier = ''; Value = ''; Notes = $scanError
+        })
+    }
+
+    $status = 'Warning'
+    if ($matches.Count -gt 0) {
+        $status = 'Action required'
+        $identifiers = (@($matches | ForEach-Object { $_.Identifier } | Select-Object -Unique) -join '; ')
+        $summary = "ACTION REQUIRED: Windows Update reports $($matches.Count) applicable CVE-related update offer(s) not installed: $identifiers. Verify the applicable .NET fix immediately; offering KBs are not necessarily installed themselves. Confirm supersedence and restart state."
+    }
+    elseif ($null -eq $hotfixError -and $hotfixes.Count -eq 0) {
+        $status = 'Action required'
+        $summary = "ACTION REQUIRED: No hotfix records installed since $($PatchSince.ToString('yyyy-MM-dd')). Patch status is UNKNOWN, not confirmed unpatched. Verify the applicable .NET security update immediately."
+    }
+    elseif ($scanError -or $hotfixError) {
+        $status = 'Action required'
+        $summary = 'ACTION REQUIRED: Patch status UNKNOWN because the assessment could not collect all evidence. Verify the applicable .NET security update and restart state immediately.'
+    }
+    else {
+        $summary = 'Patch status UNKNOWN: this check cannot confirm protection or supersedence. Verify the applicable .NET security update and restart state immediately.'
+    }
+    if ($scanError) { $summary += " Windows Update search failed: $scanError." }
+    else {
+        $summary += ' A configured WSUS/update source may omit updates; no match does not establish protection.'
+    }
+    if ($hotfixError) { $summary += " Hotfix inventory failed: $hotfixError." }
+    [pscustomobject]@{ Status = $status; Summary = $summary; Details = $evidence.ToArray() }
 }
 
 function ConvertTo-NemesIISViewResult {
@@ -337,6 +435,10 @@ function Invoke-NemesIISChecks {
         $cache.Processes
     }
 
+    Invoke-Check PatchAssessment {
+        $assessment = Get-NemesIISPatchAssessment
+        New-Outcome $assessment.Details $assessment.Summary $assessment.Status
+    }
     Invoke-Check Updates {
         $rows = @(Get-HotFix | Where-Object { $_.InstalledOn -ge $Options.PatchSince } |
             Sort-Object InstalledOn -Descending | Select-Object HotFixID, Description, InstalledOn)
