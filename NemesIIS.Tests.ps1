@@ -139,6 +139,27 @@ bad row
     Assert-Equal $markup.DocumentElement.LocalName 'Window' 'UI XAML is well-formed XML'
     Assert-Equal $markup.DocumentElement.GetAttribute('WindowState') 'Maximized' 'Application starts maximized'
     Assert-True ($markup.DocumentElement.GetAttribute('Title') -notmatch 'Niall Brady') 'Author metadata moved out of window title'
+    $ns = New-Object System.Xml.XmlNamespaceManager($markup.NameTable)
+    $ns.AddNamespace('w', 'http://schemas.microsoft.com/winfx/2006/xaml/presentation')
+    $disclaimer = $markup.SelectSingleNode("//w:TextBlock[contains(@Text, 'Findings are evidence - not proof of protection or compromise.')]", $ns)
+    Assert-True ($null -ne $disclaimer) 'Evidence disclaimer is visible on the main window'
+    $statusColumn = $markup.SelectSingleNode("//w:DataGridTemplateColumn[@Header='Status']", $ns)
+    Assert-True ($null -ne $statusColumn) 'Result status uses a colored, text-labelled template'
+    foreach ($case in @(
+        @{ Status = 'Completed'; Background = '#DDF4DF' },
+        @{ Status = 'Review'; Background = '#FFF1BC' },
+        @{ Status = 'Warning'; Background = '#FFF1BC' },
+        @{ Status = 'Error'; Background = '#FBDDDD' }
+    )) {
+        $trigger = $statusColumn.SelectSingleNode(".//w:DataTrigger[@Value='$($case.Status)']", $ns)
+        Assert-True ($null -ne $trigger) "Status $($case.Status) has a visual indicator"
+        $background = $trigger.SelectSingleNode("w:Setter[@Property='Background']", $ns)
+        Assert-Equal $background.GetAttribute('Value') $case.Background "Status $($case.Status) uses the intended colour"
+        Assert-Equal $trigger.GetAttribute('Binding') '{Binding Status}' 'Colour is based on the actual returned status'
+    }
+    $statusText = $statusColumn.SelectSingleNode(".//w:TextBlock[@Text='{Binding Status}']", $ns)
+    Assert-True ($null -ne $statusText) 'Status remains readable independently of colour'
+    Assert-True ($null -ne $markup.SelectSingleNode("//w:TextBlock[contains(@Text, 'not a security pass')]", $ns)) 'Legend clarifies that green is not a security pass'
     $aboutNode = $ast.Find({
         param($node)
         $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and

@@ -3,8 +3,8 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 0.3
-Released: 2026-12-13
+Version: 0.4
+Released: 2026-12-14
 Run in elevated Windows PowerShell 5.1 with -STA.
 #>
 #Requires -Version 5.1
@@ -53,6 +53,8 @@ $blogUrl = 'https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-
     </Grid.RowDefinitions>
     <StackPanel Grid.Row="0" Margin="0,0,0,12">
       <TextBlock Text="NemesIIS verification for SCCM / IIS" FontSize="25" FontWeight="SemiBold"/>
+      <TextBlock Text="Findings are evidence - not proof of protection or compromise." Foreground="#873900"
+                 FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,4,0,0"/>
     </StackPanel>
     <Grid Grid.Row="1">
       <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="3*"/></Grid.ColumnDefinitions>
@@ -88,11 +90,25 @@ $blogUrl = 'https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-
         </GroupBox>
       </Grid>
     </Grid>
-    <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,10,0,10">
-      <Button x:Name="Run" Content="Run selected tests" Padding="16,7" Margin="0,0,8,0"/>
-      <Button x:Name="Cancel" Content="Cancel" Padding="16,7" Margin="0,0,8,0" IsEnabled="False"/>
-      <Button x:Name="Export" Content="Export JSON report" Padding="16,7" Margin="0,0,8,0" IsEnabled="False"/>
-      <Button x:Name="About" Content="About" Padding="16,7"/>
+    <StackPanel Grid.Row="2" Margin="0,10,0,10">
+      <WrapPanel>
+        <Button x:Name="Run" Content="Run selected tests" Padding="16,7" Margin="0,0,8,0"/>
+        <Button x:Name="Cancel" Content="Cancel" Padding="16,7" Margin="0,0,8,0" IsEnabled="False"/>
+        <Button x:Name="Export" Content="Export JSON report" Padding="16,7" Margin="0,0,8,0" IsEnabled="False"/>
+        <Button x:Name="About" Content="About" Padding="16,7"/>
+      </WrapPanel>
+      <WrapPanel Margin="0,8,0,0">
+        <TextBlock Text="Result colours: " FontWeight="SemiBold" VerticalAlignment="Center"/>
+        <Border Background="#DDF4DF" BorderBrush="#36823B" BorderThickness="1" Padding="5,2" Margin="0,0,8,3">
+          <TextBlock Text="Green: Completed (not a security pass)" Foreground="#173D1A"/>
+        </Border>
+        <Border Background="#FFF1BC" BorderBrush="#9B7000" BorderThickness="1" Padding="5,2" Margin="0,0,8,3">
+          <TextBlock Text="Yellow: Review / Warning" Foreground="#523B00"/>
+        </Border>
+        <Border Background="#FBDDDD" BorderBrush="#A32F2F" BorderThickness="1" Padding="5,2" Margin="0,0,8,3">
+          <TextBlock Text="Red: Collection error" Foreground="#641515"/>
+        </Border>
+      </WrapPanel>
     </StackPanel>
     <Grid Grid.Row="3">
       <Grid.RowDefinitions><RowDefinition Height="3*"/><RowDefinition Height="8"/><RowDefinition Height="2*"/></Grid.RowDefinitions>
@@ -101,7 +117,39 @@ $blogUrl = 'https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-
         <DataGrid.Columns>
           <DataGridTextColumn Header="Server" Binding="{Binding Target}" Width="150"/>
           <DataGridTextColumn Header="Check" Binding="{Binding Check}" Width="250"/>
-          <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="90"/>
+          <DataGridTemplateColumn Header="Status" Width="100" SortMemberPath="Status">
+            <DataGridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <Border Padding="5,2" BorderThickness="1">
+                  <Border.Style>
+                    <Style TargetType="Border">
+                      <Setter Property="Background" Value="#EEEEEE"/>
+                      <Setter Property="BorderBrush" Value="#777777"/>
+                      <Style.Triggers>
+                        <DataTrigger Binding="{Binding Status}" Value="Completed">
+                          <Setter Property="Background" Value="#DDF4DF"/>
+                          <Setter Property="BorderBrush" Value="#36823B"/>
+                        </DataTrigger>
+                        <DataTrigger Binding="{Binding Status}" Value="Review">
+                          <Setter Property="Background" Value="#FFF1BC"/>
+                          <Setter Property="BorderBrush" Value="#9B7000"/>
+                        </DataTrigger>
+                        <DataTrigger Binding="{Binding Status}" Value="Warning">
+                          <Setter Property="Background" Value="#FFF1BC"/>
+                          <Setter Property="BorderBrush" Value="#9B7000"/>
+                        </DataTrigger>
+                        <DataTrigger Binding="{Binding Status}" Value="Error">
+                          <Setter Property="Background" Value="#FBDDDD"/>
+                          <Setter Property="BorderBrush" Value="#A32F2F"/>
+                        </DataTrigger>
+                      </Style.Triggers>
+                    </Style>
+                  </Border.Style>
+                  <TextBlock Text="{Binding Status}" Foreground="#202020" FontWeight="SemiBold"/>
+                </Border>
+              </DataTemplate>
+            </DataGridTemplateColumn.CellTemplate>
+          </DataGridTemplateColumn>
           <DataGridTextColumn Header="Total" Binding="{Binding Total}" Width="65"/>
           <DataGridTextColumn Header="Summary" Binding="{Binding Summary}" Width="*"/>
         </DataGrid.Columns>
@@ -344,7 +392,7 @@ $controls.Export.Add_Click({
         try {
             $report = [ordered]@{
                 Application = 'NemesIIS SCCM / IIS verification'; Author = 'Niall Brady'
-                Version = $script:NemesIISVersion; ReleaseDate = '2026-12-13'; CVE = 'CVE-2026-142748'
+                Version = $script:NemesIISVersion; ReleaseDate = '2026-12-14'; CVE = 'CVE-2026-142748'
                 MicrosoftArticle = $microsoftUrl; Blog = $blogUrl
                 RunStatus = $state.RunStatus; Started = $state.Started; Finished = $state.Finished
                 Targets = $state.Targets; Options = $state.Options
@@ -369,11 +417,13 @@ $controls.About.Add_Click({
     $text.Text = @"
 NemesIIS SCCM / IIS verification
 Author: Niall Brady
-Version: $script:NemesIISVersion | Released: 13 December 2026
+Version: $script:NemesIISVersion | Released: 14 December 2026
 
 Help: Extract the complete ZIP and double-click Start-NemesIIS.cmd. Approve the Windows administrator request, then review the download-trust prompt and choose Yes only if you trust the files. Enter localhost or domain server names, choose a role label, confirm paths/dates, and run the selected checks. Select a result to see its evidence; export JSON for all retained rows. Evidence previews are capped at 64000 characters for responsiveness.
 
 Read-only evidence collection. Findings are not a protection verdict or proof of compromise.
+
+Result colours apply to each returned check: green means collection completed, not a security pass; yellow means review or a warning about evidence; red means collection failed, not confirmed compromise. Checks not selected, cancelled, or not returned have no result or colour.
 
 CVE-2026-142748 is a .NET Framework remote code execution vulnerability, referred to as NemesIIS in the accompanying blog.
 

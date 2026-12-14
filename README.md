@@ -1,8 +1,8 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 0.3
-- **Release date:** 13 December 2026
+- **Version:** 0.4
+- **Release date:** 14 December 2026
 
 A read-only Windows PowerShell UI based on
 [the original snippets](./snippets%20for%20testing%20and%20verifying%20against%20nemesiss%20CVE.ps1).
@@ -139,10 +139,17 @@ processes; oldest retained 4688 event; and follow-up IIS child processes.
 The two overlapping positional/XML IIS-parent snippets are consolidated into
 one named-XML-field check, avoiding event-version-dependent property indexes.
 
-- **Completed:** collection completed; not a security pass.
-- **Review:** evidence or inventory needs human assessment; not confirmed compromise.
-- **Warning:** incomplete/missing evidence or a coverage caveat.
-- **Error:** a check or connection failed; the message is preserved.
+- **Green - Completed:** collection completed; not a security pass.
+- **Yellow - Review:** evidence or inventory needs human assessment; not confirmed compromise.
+- **Yellow - Warning:** incomplete/missing evidence or a coverage caveat.
+- **Red - Error:** a check or connection failed; the message is preserved. It does not mean compromise.
+
+The colour appears alongside the status text for each returned result, with a
+legend above the table. It reflects collection and review status, not whether
+the server is protected or compromised. Unselected checks and checks that
+did not return a result (for example after cancellation) have no colour;
+no overall protection verdict is calculated. Multiple servers produce
+separate results for each selected check.
 
 The evidence limit defaults to 500 rows per check. Matching counts, status
 counts and grouped totals cover the full scan; exported/displayed evidence is
@@ -194,6 +201,8 @@ run; they cannot be verified on a Linux workstation.
 
 Each published code update increments the application version.
 
+- **0.4 - 14 December 2026:** restore the prominent evidence disclaimer and
+  add labelled per-result green/yellow/red collection status indicators.
 - **0.3 - 13 December 2026:** guided double-click launcher with explicit
   download-trust consent and administrator approval; route direct UI launches
   with blocked checks to the launcher; use "Niall" throughout About except
