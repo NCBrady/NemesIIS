@@ -1,7 +1,7 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 0.8
+- **Version:** 0.9
 - **Release date:** 14 December 2026
 
 A read-only Windows PowerShell UI based on
@@ -237,20 +237,28 @@ required restarts. No findings do not rule out past or present compromise.
 
 ### If compromise is suspected
 
-Investigate possible exposure of ASP.NET machine keys and other secrets.
-Patching does not invalidate stolen keys. Rotate compromised keys as part of
-incident remediation, accounting for application dependencies. Coordinate
-with your incident response team and application owners.
+If you suspect a breach, check whether ASP.NET machine keys or other secrets
+may have been exposed. Installing updates does not make previously stolen keys
+safe. Work with your incident response team and application owners to replace
+affected keys and secrets, considering application dependencies.
+
+[Microsoft's IIS machine-key instructions](https://learn.microsoft.com/en-us/iis/application-frameworks/scenario-build-an-aspnet-website-on-iis/configuring-step-4-configure-application-security#44-machine-key-settings)
+describe how to generate keys for a general ASP.NET application. They are
+**not Configuration Manager-specific recovery instructions**: confirm the
+supported approach with Microsoft or the application vendor before changing
+ConfigMgr-managed services. Key changes can invalidate authentication cookies
+or disrupt applications; web-farm nodes may need coordinated keys. See also
+[Microsoft's web-farm machine-key guidance](https://learn.microsoft.com/en-us/iis/wmi-provider/machinekeysection-class).
 
 When suspicious-string matches, recently modified web files, or IIS child
 processes are returned, the app displays an investigation-lead notice and
 shows this guidance with the corresponding evidence. These are heuristics,
 **not proof of compromise**, and missing or unselected checks do not rule it
 out. HTTP errors, patch warnings and collection errors alone do not trigger
-the notice. The guidance is always available via **Incident guidance** and in
-JSON reports. The app does not inspect machine-key configuration or deliberately
-collect or rotate keys; collected logs and command lines may contain sensitive
-data and must be protected.
+the notice. The guidance and Microsoft link are available via **Incident
+guidance**, in lead previews and in JSON reports. The app does not inspect
+machine-key configuration or deliberately collect or rotate keys; collected
+logs and command lines may contain sensitive data and must be protected.
 
 ## About / sources
 
@@ -281,6 +289,8 @@ on a Linux workstation.
 
 Each published code update increments the application version.
 
+- **0.9 - 14 December 2026:** reword incident advice and link to Microsoft's
+  IIS machine-key instructions with application and web-farm cautions.
 - **0.8 - 14 December 2026:** display the version in the main window and add
   incident guidance for investigation leads and externally suspected compromise.
 - **0.7 - 14 December 2026:** add a standalone IIS-server role label and compare

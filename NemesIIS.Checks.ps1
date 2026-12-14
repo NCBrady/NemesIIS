@@ -1,12 +1,13 @@
 # NemesIIS verification checks
 # Author: Niall Brady
-# Version: 0.8
+# Version: 0.9
 # Released: 2026-12-14
 
 Set-StrictMode -Version 2.0
 
-$script:NemesIISVersion = '0.8'
-$script:NemesIISIncidentGuidance = 'If compromise is suspected, investigate possible exposure of ASP.NET machine keys and other secrets. Patching does not invalidate stolen keys. Rotate compromised keys as part of incident remediation, accounting for application dependencies.'
+$script:NemesIISVersion = '0.9'
+$script:NemesIISIncidentGuidance = 'If you suspect a breach, check whether ASP.NET machine keys or other secrets may have been exposed. Installing updates does not make previously stolen keys safe. Work with your incident response team and application owners to replace affected keys and secrets, considering application dependencies. Key changes can invalidate authentication cookies or disrupt applications; web-farm nodes may need coordinated keys. Microsoft IIS instructions are general guidance, not Configuration Manager-specific recovery steps; confirm the supported approach before making changes.'
+$script:NemesIISMachineKeyUrl = 'https://learn.microsoft.com/en-us/iis/application-frameworks/scenario-build-an-aspnet-website-on-iis/configuring-step-4-configure-application-security#44-machine-key-settings'
 
 $script:NemesIISCheckNames = [ordered]@{
     PatchAssessment = 'CVE security update assessment'
@@ -258,7 +259,8 @@ function ConvertTo-NemesIISViewResult {
         $preview = "$Target | $($Result.Check) | $($Result.Status)`r`n$($Result.Summary)`r`n" +
             "Total: $($Result.Total) | Evidence truncated: $($Result.Truncated)`r`n`r`n"
         if ($investigationLead) {
-            $preview += "Investigation lead, not proof of compromise.`r`n$script:NemesIISIncidentGuidance`r`n`r`n"
+            $preview += "Investigation lead, not proof of compromise.`r`n$script:NemesIISIncidentGuidance`r`n" +
+                "Microsoft IIS machine-key guidance: $script:NemesIISMachineKeyUrl`r`n`r`n"
         }
         if ($details.Count -eq 0) {
             $preview += 'No evidence rows returned. Consult the status and summary; this is not a security pass.'

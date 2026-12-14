@@ -3,7 +3,7 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 0.8
+Version: 0.9
 Released: 2026-12-14
 Run in elevated Windows PowerShell 5.1 with -STA.
 #>
@@ -404,9 +404,29 @@ $controls.Results.Add_SelectionChanged({
     catch { Show-AppError $_.Exception.Message }
 })
 $controls.Incident.Add_Click({
-    [void][Windows.MessageBox]::Show($window,
-        "Investigation leads are not proof of compromise. No matches do not rule it out.`r`n`r`n$script:NemesIISIncidentGuidance`r`n`r`nCoordinate with your incident response team and application owners. This tool does not inspect machine-key configuration or rotate secrets; collected logs and command lines may contain sensitive data.",
-        'Incident guidance', 'OK', 'Information')
+    $incident = New-Object Windows.Window
+    $incident.Title = 'Incident guidance'; $incident.Owner = $window
+    $incident.Width = 700; $incident.Height = 430; $incident.WindowStartupLocation = 'CenterOwner'
+    $panel = New-Object Windows.Controls.StackPanel
+    $panel.Margin = [Windows.Thickness]::new(20)
+    $text = New-Object Windows.Controls.TextBlock
+    $text.TextWrapping = 'Wrap'
+    $text.Text = "Investigation leads are not proof of compromise. No matches do not rule it out.`r`n`r`n$script:NemesIISIncidentGuidance`r`n`r`nThis tool does not inspect machine-key configuration or rotate secrets; collected logs and command lines may contain sensitive data."
+    [void]$panel.Children.Add($text)
+    $button = New-Object Windows.Controls.Button
+    $button.Content = 'Open Microsoft IIS machine-key guidance'
+    $button.Tag = $script:NemesIISMachineKeyUrl
+    $button.Margin = [Windows.Thickness]::new(0, 15, 0, 0); $button.Padding = [Windows.Thickness]::new(6)
+    $button.Add_Click({
+        param($sender, $eventArgs)
+        try { Start-Process -FilePath ([string]$sender.Tag) -ErrorAction Stop }
+        catch { Show-AppError $_.Exception.Message }
+    })
+    [void]$panel.Children.Add($button)
+    $scroll = New-Object Windows.Controls.ScrollViewer
+    $scroll.VerticalScrollBarVisibility = 'Auto'; $scroll.Content = $panel
+    $incident.Content = $scroll
+    [void]$incident.ShowDialog()
 })
 $controls.Export.Add_Click({
     $dialog = New-Object Microsoft.Win32.SaveFileDialog
@@ -422,6 +442,7 @@ $controls.Export.Add_Click({
                 Targets = $state.Targets; Options = $state.Options
                 Disclaimer = 'Read-only heuristic evidence, not a protection verdict. Missing evidence and no matches do not rule out compromise.'
                 IncidentGuidance = $script:NemesIISIncidentGuidance
+                MachineKeyGuidanceUrl = $script:NemesIISMachineKeyUrl
                 Results = @($state.Results | Select-Object * -ExcludeProperty EvidenceText)
             }
             ConvertTo-Json -InputObject $report -Depth 12 |

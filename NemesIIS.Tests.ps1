@@ -355,6 +355,13 @@ bad row
     }, $true)
     Assert-True ($versionAssignment.Extent.Text.Contains('$script:NemesIISVersion')) 'Version label uses the shared version'
     Assert-True ($null -ne $markup.SelectSingleNode("//w:Button[@x:Name='Incident']", $ns)) 'Incident guidance is always accessible'
+    $incidentNode = $ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+            $node.Expression.Extent.Text -eq '$controls.Incident' -and $node.Member.Value -eq 'Add_Click'
+    }, $true)
+    Assert-True ($incidentNode.Extent.Text.Contains('$button.Tag = $script:NemesIISMachineKeyUrl')) 'Incident dialog links to the shared Microsoft guidance'
+    Assert-True ($incidentNode.Extent.Text.Contains('Start-Process -FilePath ([string]$sender.Tag) -ErrorAction Stop')) 'Incident dialog opens the linked guidance and reports failures'
     $notice = $markup.SelectSingleNode("//w:TextBlock[@x:Name='IncidentNotice']", $ns)
     Assert-Equal $notice.GetAttribute('Visibility') 'Collapsed' 'Investigation notice starts hidden'
     Assert-True ($notice.GetAttribute('Text') -match 'not proof of compromise') 'Investigation notice does not claim compromise'
@@ -408,6 +415,7 @@ bad row
         Assert-True ($outputData[0].EvidenceText -match 'fixture.log') 'Worker prepares evidence before returning a selectable row'
         Assert-True $outputData[0].InvestigationLead 'Positive indicator count is an investigation lead'
         Assert-True ($outputData[0].EvidenceText.Contains($script:NemesIISIncidentGuidance)) 'Lead preview includes incident guidance'
+        Assert-True ($outputData[0].EvidenceText.Contains($script:NemesIISMachineKeyUrl)) 'Lead preview includes the Microsoft instructions'
         foreach ($checkId in @('Indicators', 'WebFiles', 'AdditionalFiles', 'IISProcesses', 'PostPatchProcesses')) {
             $fixture = $outputData[0].PSObject.Copy()
             $fixture.CheckId = $checkId; $fixture.Status = 'Warning'; $fixture.Total = 1; $fixture.Details = @()
@@ -429,6 +437,7 @@ bad row
             $converted = ConvertTo-NemesIISViewResult -Result $fixture -Target 'localhost'
             Assert-True (-not $converted.InvestigationLead) "$($case.CheckId) $($case.Status) is not an automatic compromise lead"
             Assert-True (-not $converted.EvidenceText.Contains($script:NemesIISIncidentGuidance)) 'Non-lead preview does not suggest suspicion'
+            Assert-True (-not $converted.EvidenceText.Contains($script:NemesIISMachineKeyUrl)) 'Non-lead preview does not display incident instructions'
         }
         & {
             $receiveNode = $ast.Find({
@@ -465,6 +474,7 @@ bad row
         Assert-Equal $roundTrip.Results.Count 2 'JSON report preserves result array'
         Assert-Equal $roundTrip.Results[0].Details.Count 1 'JSON report preserves evidence'
         Assert-Equal $roundTrip.IncidentGuidance $script:NemesIISIncidentGuidance 'Actual JSON report includes incident guidance'
+        Assert-Equal $roundTrip.MachineKeyGuidanceUrl $script:NemesIISMachineKeyUrl 'Actual JSON report includes the Microsoft instructions'
         Assert-True $roundTrip.Results[0].InvestigationLead 'JSON report identifies investigation leads'
         Assert-True ($null -eq $roundTrip.Results[0].PSObject.Properties['EvidenceText']) 'JSON export omits the preview only'
     }
