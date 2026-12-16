@@ -3,8 +3,8 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 0.9
-Released: 2026-12-14
+Version: 0.10
+Released: 2026-12-16
 Run in elevated Windows PowerShell 5.1 with -STA.
 #>
 #Requires -Version 5.1
@@ -38,6 +38,7 @@ if (@($coreStreams | Where-Object Stream -eq 'Zone.Identifier').Count -gt 0) {
 . $corePath
 $microsoftUrl = 'https://support.microsoft.com/en-us/servicing/dotnetframework/microsoft-server/2022/2026/12/december-8-2026-5139776'
 $blogUrl = 'https://www.windows-noob.com/forums/topic/23996-verifying-your-sccm-servers-protection-against-nemesiis-cve-2026-142748/'
+$securityBlogUrl = 'https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/'
 
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -414,7 +415,7 @@ $controls.Incident.Add_Click({
     $text.Text = "Investigation leads are not proof of compromise. No matches do not rule it out.`r`n`r`n$script:NemesIISIncidentGuidance`r`n`r`nThis tool does not inspect machine-key configuration or rotate secrets; collected logs and command lines may contain sensitive data."
     [void]$panel.Children.Add($text)
     $button = New-Object Windows.Controls.Button
-    $button.Content = 'Open Microsoft IIS machine-key guidance'
+    $button.Content = 'Open Microsoft machine-key recovery guidance'
     $button.Tag = $script:NemesIISMachineKeyUrl
     $button.Margin = [Windows.Thickness]::new(0, 15, 0, 0); $button.Padding = [Windows.Thickness]::new(6)
     $button.Add_Click({
@@ -436,8 +437,9 @@ $controls.Export.Add_Click({
         try {
             $report = [ordered]@{
                 Application = 'NemesIIS SCCM / IIS verification'; Author = 'Niall Brady'
-                Version = $script:NemesIISVersion; ReleaseDate = '2026-12-14'; CVE = 'CVE-2026-142748'
-                MicrosoftArticle = $microsoftUrl; Blog = $blogUrl
+                Version = $script:NemesIISVersion; ReleaseDate = '2026-12-16'; CVE = 'CVE-2026-142748'
+                RelatedCVE = 'CVE-2026-105519'; MicrosoftArticle = $microsoftUrl; Blog = $blogUrl
+                MicrosoftSecurityBlog = $securityBlogUrl
                 RunStatus = $state.RunStatus; Started = $state.Started; Finished = $state.Finished
                 Targets = $state.Targets; Options = $state.Options
                 Disclaimer = 'Read-only heuristic evidence, not a protection verdict. Missing evidence and no matches do not rule out compromise.'
@@ -463,7 +465,7 @@ $controls.About.Add_Click({
     $text.Text = @"
 NemesIIS SCCM / IIS verification
 Author: Niall Brady
-Version: $script:NemesIISVersion | Released: 14 December 2026
+Version: $script:NemesIISVersion | Released: 16 December 2026
 
 Help: Extract the complete ZIP and double-click Start-NemesIIS.cmd. Approve the Windows administrator request, then review the download-trust prompt and choose Yes only if you trust the files. Enter localhost or domain server names, choose a role label, confirm paths/dates, and run the selected checks. Select a result to see its evidence; export JSON for all retained rows. Evidence previews are capped at 64000 characters for responsiveness.
 
@@ -475,6 +477,8 @@ The CVE security update assessment searches the target's configured Windows Upda
 
 CVE-2026-142748 is a .NET Framework remote code execution vulnerability, referred to as NemesIIS in the accompanying blog.
 
+Microsoft also describes a self-propagating worm and a separate IIS vulnerability, CVE-2026-105519. Its IIS update and the .NET update are separate; verify both and the required full server restart. Known worm task names and Defender exclusions are investigation leads or inventory, not proof of compromise.
+
 Niall's article describes unauthenticated exploitation of IIS / ASP.NET on .NET Framework through crafted HTTP request paths and reports active attacks. SCCM primary servers and distribution points hosting IIS should be assessed.
 
 Microsoft's December 8, 2026 article KB5139776 covers .NET Framework 3.5, 4.8 and 4.8.1 on Windows Server 2022. It links to KB5137287 (3.5/4.8) and KB5137284 (3.5/4.8.1). Other Windows Server versions require their applicable updates; this app does not infer protection from a date or a single KB.
@@ -485,6 +489,7 @@ No exploits, patch installation or server configuration changes are performed. R
 "@
     [void]$panel.Children.Add($text)
     foreach ($link in @(@{ Label = 'Open Microsoft update article'; Url = $microsoftUrl },
+            @{ Label = 'Open Microsoft security and worm guidance'; Url = $securityBlogUrl },
             @{ Label = "Open Niall's windows-noob article"; Url = $blogUrl })) {
         $button = New-Object Windows.Controls.Button
         $button.Content = $link.Label; $button.Tag = $link.Url

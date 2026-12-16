@@ -51,6 +51,22 @@ bad row
     Assert-Equal $b.ParseIssues 1 'Missing W3C header reported'
     Assert-Equal $b.StatusSummary.Count 0 'Missing header not treated as parsed success'
 
+    $shapeLog = Join-Path $temp 'request-shapes.log'
+    @'
+#Fields: cs-method cs-uri-stem cs-uri-query sc-status
+GET /app/(X(A))/protected - 200
+GET /WebResource.axd id=123 200
+GET /normal path=%2e%2e 404
+GET /normal - 200
+#Fields: cs-method cs-uri-stem sc-status
+GET /missing-query 200
+'@ | Set-Content -LiteralPath $shapeLog
+    $shapes = Read-NemesIISLogs -Files @(Get-Item -LiteralPath $shapeLog) -Limit 1
+    Assert-Equal $shapes.RequestShapeCount 3 'IIS request shapes are matched in the parsed stem and query'
+    Assert-Equal $shapes.RequestShapes.Count 1 'Request shape evidence is capped without reducing counts'
+    Assert-Equal $shapes.RequestShapeMissingFields 1 'Missing W3C URI query fields are reported'
+    Assert-Equal $shapes.RequestShapeRows 5 'Parsed request rows are counted even when URI fields are absent'
+
     $script:events = @(
         (New-TestEvent ([datetime]'2026-12-10') '<Data Name="TokenElevationType"/><Data Name="CommandLine">cmd /c whoami</Data><Data Name="NewProcessName">C:\Windows\cmd.exe</Data><Data Name="ParentProcessName">C:\Windows\System32\inetsrv\w3wp.exe</Data>'),
         (New-TestEvent ([datetime]'2026-11-10') '<Data Name="NewProcessName">C:\Windows\cmd.exe</Data><Data Name="CreatorProcessName">C:\Windows\System32\inetsrv\w3wp.exe</Data>'),
@@ -112,6 +128,10 @@ bad row
     function Get-HotFix {
         if ($script:hotfixMode -eq 'Error') { throw 'Mock hotfix inventory failure' }
         if ($script:hotfixMode -eq 'Empty') { return }
+        if ($script:hotfixMode -eq 'IIS') {
+            [pscustomobject]@{ HotFixID = 'KB5143584'; Description = 'Security Update'; InstalledOn = [datetime]'2026-12-11' }
+            return
+        }
         if ($script:hotfixMode -eq 'Offering') {
             [pscustomobject]@{ HotFixID = 'KB5139776'; Description = 'Offering'; InstalledOn = [datetime]'2026-12-12' }
             return
@@ -135,6 +155,7 @@ bad row
         }
     }
     function Get-NemesIISWindowsUpdateScan {
+        $script:scanCalls++
         if ($script:scanMode -eq 'Error') { throw 'Mock WSUS unavailable' }
         $updates = @()
         if ($script:scanMode -eq 'Missing') {
@@ -147,6 +168,11 @@ bad row
                 KbIds = @('1234567'); Title = 'Unrelated update'; Hidden = $false; UpdateId = 'unrelated-id'
             })
         }
+        if ($script:scanMode -eq 'IISMissing') {
+            $updates = @([pscustomobject]@{
+                KbIds = @('5143584'); Title = 'IIS security update'; Hidden = $false; UpdateId = 'iis-id'
+            })
+        }
         [pscustomobject]@{ Source = 'Mock configured WSUS'; Updates = $updates }
     }
     function Get-WindowsPackage {
@@ -157,6 +183,25 @@ bad row
     function Get-Website { [pscustomobject]@{ Name = 'SCCM'; State = 'Started'; PhysicalPath = $temp } }
     function Get-WebVirtualDirectory { [pscustomobject]@{ Site = 'SCCM'; Application = '/'; Path = '/dp'; PhysicalPath = $temp } }
     function Get-WebApplication { [pscustomobject]@{ Path = '/app'; PhysicalPath = $temp } }
+    function Get-ScheduledTask {
+        param($TaskPath, $ErrorAction)
+        if ($script:taskMode -eq 'Error') { throw 'Mock task access denied' }
+        if ($TaskPath -ne '\*') { throw 'Expected all task paths' }
+        if ($script:taskMode -eq 'Found') {
+            [pscustomobject]@{
+                TaskPath = '\custom\'; TaskName = 'WinDefUpdBoot'; State = 'Ready'
+                Principal = [pscustomobject]@{ UserId = 'SYSTEM' }
+                Actions = @([pscustomobject]@{ Execute = 'powershell.exe'; Arguments = '-File test.ps1' })
+            }
+        }
+    }
+    function Get-MpPreference {
+        param($ErrorAction)
+        if ($script:defenderMode -eq 'Error') { throw 'Mock Defender unavailable' }
+        [pscustomobject]@{
+            ExclusionPath = @('C:\example'); ExclusionProcess = @(); ExclusionExtension = @()
+        }
+    }
     function Get-WinEvent {
         param($FilterHashtable, [switch]$Oldest, [int]$MaxEvents, $ErrorAction)
         if ($script:eventFailure -eq 'Denied') { throw 'Security log access denied (mock)' }
@@ -169,7 +214,8 @@ bad row
         if ($Oldest) { $script:events | Sort-Object TimeCreated | Select-Object -First 1 }
         else { $script:events | Where-Object TimeCreated -ge $FilterHashtable.StartTime }
     }
-    $script:eventFailure = ''; $script:hotfixMode = ''; $script:scanMode = ''
+    $script:eventFailure = ''; $script:hotfixMode = ''; $script:scanMode = ''; $script:scanCalls = 0
+    $script:taskMode = ''; $script:defenderMode = ''
     $script:bootMode = ''; $script:osBuild = '20348'; $script:productType = 3
     $script:lastBoot = [datetime]'2026-12-13T08:00:00'; $script:cimCalls = 0
     $webFile = Join-Path $temp 'test.aspx'
@@ -182,7 +228,8 @@ bad row
         EventSince = [datetime]'2026-11-01'; FollowUpSince = [datetime]'2026-12-09'
     }
     $results = @(Invoke-NemesIISChecks $options)
-    Assert-Equal $results.Count 18 'All snippet operations and the CVE assessment are represented'
+    Assert-Equal $results.Count 22 'All checks, including IIS, request-shape and worm assessments, are represented'
+    Assert-Equal $script:scanCalls 1 'Both update assessments share one Windows Update scan'
     Assert-Equal @($results | Where-Object Status -eq 'Error').Count 0 'All checks execute with mocked server APIs'
     $updates = $results | Where-Object CheckId -eq 'Updates'
     Assert-Equal $updates.Total 1 'Patch date filters inventory'
@@ -196,7 +243,90 @@ bad row
     Assert-Equal ($results | Where-Object CheckId -eq 'Retention').Status 'Warning' 'Retention gap exposed'
     Assert-Equal ($results | Where-Object CheckId -eq 'WebFiles').Total 1 'Overlapping IIS roots do not duplicate file evidence'
     Assert-Equal ($results | Where-Object CheckId -eq 'PatchAssessment').Status 'Warning' 'Empty update scan never claims protection'
-    Write-Output 'PASS: All 18 checks, date windows, incomplete evidence and no false protection verdict'
+    $shapeCheck = $results | Where-Object CheckId -eq 'IISRequestShapes'
+    Assert-True ($shapeCheck.Status -eq 'Warning' -and $shapeCheck.Total -eq 3) 'Request-shape check retains matches and warns about incomplete URI fields'
+    Write-Output 'PASS: All 22 checks, shared update scan, date windows and incomplete evidence'
+
+    $emptyLogRoot = Join-Path $temp 'empty-log-root'
+    [void](New-Item -ItemType Directory -Path $emptyLogRoot)
+    '#Fields: cs-method cs-uri-stem cs-uri-query sc-status' | Set-Content -LiteralPath (Join-Path $emptyLogRoot 'empty.log')
+    $emptyShapeOptions = $options.Clone()
+    $emptyShapeOptions.LogPath = $emptyLogRoot; $emptyShapeOptions.CheckIds = @('IISRequestShapes')
+    $emptyShape = @(Invoke-NemesIISChecks $emptyShapeOptions)[0]
+    Assert-True ($emptyShape.Status -eq 'Warning' -and $emptyShape.Summary -match 'Parsed rows=0') 'An empty log cannot imply request-shape coverage'
+
+    $options.CheckIds = @('IISPatchAssessment')
+    $script:scanMode = 'IISMissing'; $script:hotfixMode = 'IIS'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-Equal $assessment.Status 'Action required' 'An offered IIS fix is actionable even when a matching record exists'
+    Assert-True ($assessment.Summary -match 'KB5143584.*not installed|not installed.*KB5143584') 'IIS offer identifies the update'
+    Assert-True ($assessment.Summary -match 'separate.*\.NET.*restart status is UNKNOWN') 'Separate CVE and independent restart state are explicit'
+    $script:scanMode = ''; $script:hotfixMode = 'Empty'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-True ($assessment.Status -eq 'Action required' -and $assessment.Summary -match 'not proof of an unpatched') 'Missing known record prompts verification without a false verdict'
+    $script:hotfixMode = 'IIS'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-True ($assessment.Status -eq 'Warning' -and $assessment.Summary -match 'protection remain.*UNKNOWN') 'Installed record does not claim protection'
+    $script:scanMode = 'Error'
+    $assessment = @(Invoke-NemesIISChecks $options)[0]
+    Assert-True ($assessment.Status -eq 'Action required' -and $assessment.Summary -match 'Mock WSUS unavailable') 'IIS update scan failure is surfaced'
+    $script:scanMode = ''; $script:hotfixMode = ''
+
+    $options.CheckIds = @('WormTasks', 'DefenderExclusions')
+    $script:taskMode = 'Found'
+    $wormResults = @(Invoke-NemesIISChecks $options)
+    $taskResult = $wormResults | Where-Object CheckId -eq 'WormTasks'
+    Assert-Equal $taskResult.Total 1 'Known worm task is detected'
+    Assert-True ($taskResult.Status -eq 'Review' -and $taskResult.Details[0].Actions -match 'powershell.exe') 'Task action retained without claiming compromise'
+    Assert-True ((ConvertTo-NemesIISViewResult -Result $taskResult -Target 'localhost').InvestigationLead) 'Known task match displays incident guidance'
+    $defenderResult = $wormResults | Where-Object CheckId -eq 'DefenderExclusions'
+    Assert-True ($defenderResult.Status -eq 'Review' -and $defenderResult.Details[0].Type -eq 'ExclusionPath') 'Defender exclusions are reviewable inventory'
+    Assert-True (-not (ConvertTo-NemesIISViewResult -Result $defenderResult -Target 'localhost').InvestigationLead) 'An ordinary exclusion is not treated as a compromise lead'
+    $script:taskMode = 'Error'; $script:defenderMode = 'Error'
+    $failedChecks = @(Invoke-NemesIISChecks $options)
+    Assert-Equal @($failedChecks | Where-Object Status -eq 'Error').Count 2 'Task and Defender collection errors are explicit'
+    Assert-True (($failedChecks | Where-Object CheckId -eq 'WormTasks').Summary -match 'Mock task access denied') 'Task access error is retained'
+    $script:taskMode = ''; $script:defenderMode = ''
+    $noTasks = @(Invoke-NemesIISChecks @{ CheckIds = @('WormTasks'); DetailLimit = 5; Role = 'IIS server' })[0]
+    Assert-True ($noTasks.Total -eq 0 -and $noTasks.Summary -match 'does not rule it out') 'No known task names never rules out compromise'
+    Write-Output 'PASS: Separate IIS CVE assessment, worm task names and Defender exclusion inventory'
+
+    $candidates = @(Get-NemesIISSccmWebCandidates -Path 'D:\Program Files\SMS_CCM\SMS_BGB' `
+        -IISRoots @('E:\custom\SMS_CCM\SMS_MP') -DriveRoots @('D:\', 'E:\'))
+    Assert-True ($candidates -contains 'D:\SMS_CCM\SMS_BGB') 'Same-drive relocated SCCM folder is a candidate'
+    Assert-True ($candidates -contains 'E:\custom\SMS_CCM\SMS_BGB') 'SCCM root from another IIS mapping is a candidate'
+    Assert-True ($candidates -contains 'E:\SMS_CCM\SMS_BGB') 'Other fixed drives are checked at bounded SCCM roots'
+    Assert-Equal @(Get-NemesIISSccmWebCandidates -Path 'D:\other\site' -IISRoots @() -DriveRoots @('D:\')).Count 0 'Unrelated IIS paths are never guessed'
+    Assert-Equal @(Get-NemesIISSccmWebCandidates -Path 'D:\SMS_CCM\..\other' -IISRoots @() -DriveRoots @('D:\')).Count 0 'Traversal is not used to construct candidate paths'
+    & {
+        $driveRoot = Join-Path $temp 'drive'
+        $candidateDir = Join-Path $driveRoot 'SMS_CCM/SMS_BGB'
+        [void](New-Item -ItemType Directory -Path $candidateDir -Force)
+        $candidateFile = Join-Path $candidateDir 'candidate.aspx'
+        'Fixture' | Set-Content -LiteralPath $candidateFile
+        (Get-Item -LiteralPath $candidateFile).LastWriteTime = [datetime]'2026-12-10'
+        [void](New-PSDrive -Name D -PSProvider FileSystem -Root $driveRoot)
+        try {
+            function Get-NemesIISFixedDriveRoots { 'D:\' }
+            function Get-WebApplication { [pscustomobject]@{ Path = '/BGB'; PhysicalPath = 'D:\Program Files\SMS_CCM\SMS_BGB' } }
+            $options.CheckIds = @('WebFiles'); $options.DetailLimit = 5
+            $scan = @(Invoke-NemesIISChecks $options)[0]
+            Assert-Equal $scan.Status 'Warning' 'Missing configured mapping remains a coverage warning'
+            Assert-Equal $scan.Total 2 'Other roots and relocated candidate are both scanned'
+            Assert-True ($scan.Summary -match 'Configured web directory unavailable.*D:.*Program Files.*SMS_BGB') 'Missing IIS path remains visible'
+            Assert-True ($scan.Summary -match 'Alternative candidate selected, not verified as the IIS mapping: D:\\SMS_CCM\\SMS_BGB') 'Candidate is explicitly identified without claiming an IIS mapping'
+            Assert-True (@($scan.Details | Where-Object FullName -match 'candidate\.aspx').Count -eq 1) 'Candidate file evidence survives partial coverage'
+            function Get-WebApplication { [pscustomobject]@{ Path = '/BGB'; PhysicalPath = 'Z:\Program Files\SMS_CCM\SMS_BGB' } }
+            $scan = @(Invoke-NemesIISChecks $options)[0]
+            Assert-True ($scan.Summary -match 'Alternative candidate selected.*D:\\SMS_CCM\\SMS_BGB') 'A missing original drive does not prevent candidate discovery'
+            function Get-WebApplication { [pscustomobject]@{ Path = '/missing'; PhysicalPath = 'D:\missing-web-root' } }
+            $scan = @(Invoke-NemesIISChecks $options)[0]
+            Assert-True ($scan.Status -eq 'Warning' -and $scan.Total -gt 0 -and $scan.Summary -match 'missing-web-root') 'An unresolved unrelated root does not erase accessible evidence'
+        }
+        finally { Remove-PSDrive -Name D }
+    }
+    $options.DetailLimit = 1
+    Write-Output 'PASS: Relocated SCCM root discovery and partial web-scan evidence'
 
     $options.CheckIds = @('PatchAssessment')
     $options.PatchSince = [datetime]'2020-01-01'
@@ -416,7 +546,7 @@ bad row
         Assert-True $outputData[0].InvestigationLead 'Positive indicator count is an investigation lead'
         Assert-True ($outputData[0].EvidenceText.Contains($script:NemesIISIncidentGuidance)) 'Lead preview includes incident guidance'
         Assert-True ($outputData[0].EvidenceText.Contains($script:NemesIISMachineKeyUrl)) 'Lead preview includes the Microsoft instructions'
-        foreach ($checkId in @('Indicators', 'WebFiles', 'AdditionalFiles', 'IISProcesses', 'PostPatchProcesses')) {
+        foreach ($checkId in @('Indicators', 'WebFiles', 'AdditionalFiles', 'IISProcesses', 'PostPatchProcesses', 'WormTasks')) {
             $fixture = $outputData[0].PSObject.Copy()
             $fixture.CheckId = $checkId; $fixture.Status = 'Warning'; $fixture.Total = 1; $fixture.Details = @()
             $converted = ConvertTo-NemesIISViewResult -Result $fixture -Target 'localhost'
@@ -464,6 +594,7 @@ bad row
         }, $true)
         $roundTrip = & {
             $microsoftUrl = 'https://example.test/microsoft'; $blogUrl = 'https://example.test/blog'
+            $securityBlogUrl = 'https://example.test/security-blog'
             $state = @{
                 RunStatus = 'Completed'; Started = 'start'; Finished = 'finish'; Targets = @('localhost')
                 Options = $options; Results = $outputData

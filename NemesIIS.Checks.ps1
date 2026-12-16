@@ -1,21 +1,23 @@
 # NemesIIS verification checks
 # Author: Niall Brady
-# Version: 0.9
-# Released: 2026-12-14
+# Version: 0.10
+# Released: 2026-12-16
 
 Set-StrictMode -Version 2.0
 
-$script:NemesIISVersion = '0.9'
-$script:NemesIISIncidentGuidance = 'If you suspect a breach, check whether ASP.NET machine keys or other secrets may have been exposed. Installing updates does not make previously stolen keys safe. Work with your incident response team and application owners to replace affected keys and secrets, considering application dependencies. Key changes can invalidate authentication cookies or disrupt applications; web-farm nodes may need coordinated keys. Microsoft IIS instructions are general guidance, not Configuration Manager-specific recovery steps; confirm the supported approach before making changes.'
-$script:NemesIISMachineKeyUrl = 'https://learn.microsoft.com/en-us/iis/application-frameworks/scenario-build-an-aspnet-website-on-iis/configuring-step-4-configure-application-security#44-machine-key-settings'
+$script:NemesIISVersion = '0.10'
+$script:NemesIISIncidentGuidance = 'If you suspect a breach, coordinate containment with your incident response team and check whether ASP.NET machine keys or other secrets may have been exposed. Patching does not remove existing malware or persistence, or make previously stolen keys safe. Work with application owners to replace affected keys and secrets, considering application dependencies. Key changes can invalidate authentication cookies or disrupt applications; web-farm nodes may need coordinated keys. Microsoft instructions are general guidance, not Configuration Manager-specific recovery steps; confirm the supported approach before making changes.'
+$script:NemesIISMachineKeyUrl = 'https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/#step-3-if-compromised-replace-exposed-machine-keys'
 
 $script:NemesIISCheckNames = [ordered]@{
     PatchAssessment = 'CVE security update assessment'
+    IISPatchAssessment = 'Separate IIS CVE update assessment'
     Updates = 'Updates installed since patch release'
     Packages = '.NET and rollup package inventory'
     RecentUpdates = 'Last 15 installed updates'
     LogInventory = 'IIS log inventory'
     Indicators = 'Suspicious strings in IIS logs'
+    IISRequestShapes = 'IIS CVE request-shape leads'
     ResponseLines = 'HTTP 500 / 401 / 403 log lines'
     StatusSummary = 'W3C HTTP status summary'
     Status500 = 'HTTP 500 request details'
@@ -28,6 +30,8 @@ $script:NemesIISCheckNames = [ordered]@{
     IISProcesses = 'Processes spawned by IIS'
     Retention = 'Oldest retained process creation event'
     PostPatchProcesses = 'Processes spawned by IIS since follow-up date'
+    WormTasks = 'Known worm scheduled task names'
+    DefenderExclusions = 'Microsoft Defender exclusions inventory'
 }
 
 function Get-NemesIISWindowsUpdateScan {
@@ -135,6 +139,7 @@ function Get-NemesIISRestartAssessment {
 }
 
 function Get-NemesIISPatchAssessment {
+    param([scriptblock]$UpdateScan = { Get-NemesIISWindowsUpdateScan })
     $patchSince = [datetime]'2026-12-08'
     # Microsoft December 2026 .NET CVE fixes and their server offering KBs.
     $cveKbs = @('5134786', '5137295', '5137290', '5137289', '5139772',
@@ -160,7 +165,7 @@ function Get-NemesIISPatchAssessment {
         })
     }
     try {
-        $scan = Get-NemesIISWindowsUpdateScan
+        $scan = & $UpdateScan
         $matches = @(foreach ($update in $scan.Updates) {
             $matchedKbs = @($update.KbIds | Where-Object { $cveKbs -contains ($_ -replace '^KB', '') })
             if ($matchedKbs.Count -gt 0) {
@@ -224,6 +229,82 @@ function Get-NemesIISPatchAssessment {
     [pscustomobject]@{ Status = $status; Summary = $summary; Details = $evidence.ToArray() }
 }
 
+function Get-NemesIISIISPatchAssessment {
+    param([scriptblock]$UpdateScan = { Get-NemesIISWindowsUpdateScan })
+    $knownKbs = @('5143581', '5143582', '5143584', '5143580', '5143588')
+    $rows = New-Object 'System.Collections.Generic.List[object]'
+    $installed = @(); $offers = @(); $errors = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $installed = @(Get-HotFix -ErrorAction Stop | Where-Object {
+            $knownKbs -contains ([string]$_.HotFixID -replace '^KB', '')
+        })
+        foreach ($fix in $installed) {
+            $date = ''
+            if ($null -ne $fix.InstalledOn) { $date = ([datetime]$fix.InstalledOn).ToString('yyyy-MM-dd') }
+            $rows.Add([pscustomobject]@{ Source = 'Get-HotFix'; Finding = 'Known IIS update record'
+                Identifier = [string]$fix.HotFixID; Value = $date; Notes = 'Installation record alone does not establish protection or restart completion.' })
+        }
+    }
+    catch { $errors.Add("Hotfix inventory failed: $($_.Exception.Message)") }
+    try {
+        $scan = & $UpdateScan
+        $offers = @(foreach ($update in $scan.Updates) {
+            $ids = @($update.KbIds | Where-Object { $knownKbs -contains ([string]$_ -replace '^KB', '') })
+            if ($ids.Count -gt 0) {
+                [pscustomobject]@{ Source = $scan.Source; Finding = 'Applicable IIS update offered as not installed'
+                    Identifier = (($ids | ForEach-Object { 'KB' + ($_ -replace '^KB', '') }) -join ', ')
+                    Value = [string]$update.Title; Notes = "Hidden=$($update.Hidden); Update ID=$($update.UpdateId)." }
+            }
+        })
+        foreach ($offer in $offers) { $rows.Add($offer) }
+        $rows.Add([pscustomobject]@{ Source = $scan.Source; Finding = 'Search completed'; Identifier = ''
+            Value = [string]$offers.Count; Notes = 'Only listed December 10 IIS update KBs are matched; no match does not establish protection.' })
+    }
+    catch { $errors.Add("Windows Update search failed: $($_.Exception.Message)") }
+    $summary = 'CVE-2026-105519 is separate from the .NET CVE and requires its own applicable IIS update. '
+    $status = 'Warning'
+    if ($offers.Count -gt 0) {
+        $status = 'Action required'
+        $summary += "ACTION REQUIRED: Applicable IIS update offered as not installed: $((@($offers | ForEach-Object Identifier) | Select-Object -Unique) -join '; '). "
+    }
+    elseif ($errors.Count -gt 0 -or $installed.Count -eq 0) {
+        $status = 'Action required'
+        $summary += 'ACTION REQUIRED: IIS update status UNKNOWN; verify deployment immediately. No known hotfix record is not proof of an unpatched server; superseding updates may not be listed. '
+    }
+    else { $summary += 'A known IIS update record was found; applicability, supersedence and protection remain UNKNOWN. ' }
+    if ($errors.Count -gt 0) { $summary += ($errors -join ' ') + ' ' }
+    $summary += 'IIS update restart status is UNKNOWN; verify it separately. Microsoft normally requires a full server restart, with package-specific guidance for hotpatch.'
+    [pscustomobject]@{ Status = $status; Summary = $summary; Details = $rows.ToArray() }
+}
+
+function Get-NemesIISSccmWebCandidates {
+    param([string]$Path, [string[]]$IISRoots, [string[]]$DriveRoots)
+    $pattern = '^(?<root>[a-zA-Z]:\\(?:[^\\]+\\)*SMS_CCM)(?<tail>\\.*)?$'
+    $match = [regex]::Match($Path, $pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if (-not $match.Success -or $match.Groups['tail'].Value -match '(^|\\)\.\.(\\|$)') { return }
+    $tail = $match.Groups['tail'].Value
+    $roots = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($iisRoot in $IISRoots) {
+        $other = [regex]::Match([string]$iisRoot, $pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if ($other.Success) { [void]$roots.Add($other.Groups['root'].Value) }
+    }
+    foreach ($drive in $DriveRoots) {
+        if ($drive -match '^[a-zA-Z]:\\$') {
+            [void]$roots.Add("${drive}SMS_CCM")
+            [void]$roots.Add("${drive}Program Files\SMS_CCM")
+        }
+    }
+    foreach ($root in $roots) {
+        $candidate = $root + $tail
+        if ($candidate -ine $Path) { $candidate }
+    }
+}
+
+function Get-NemesIISFixedDriveRoots {
+    [IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq [IO.DriveType]::Fixed } |
+        ForEach-Object { $_.RootDirectory.FullName }
+}
+
 function ConvertTo-NemesIISViewResult {
     [CmdletBinding()]
     param(
@@ -255,12 +336,12 @@ function ConvertTo-NemesIISViewResult {
             [pscustomobject]$record
         })
         $investigationLead = $Result.CheckId -in @('Indicators', 'WebFiles', 'AdditionalFiles',
-            'IISProcesses', 'PostPatchProcesses') -and $Result.Total -gt 0 -and $Result.Status -ne 'Error'
+            'IISProcesses', 'PostPatchProcesses', 'WormTasks') -and $Result.Total -gt 0 -and $Result.Status -ne 'Error'
         $preview = "$Target | $($Result.Check) | $($Result.Status)`r`n$($Result.Summary)`r`n" +
             "Total: $($Result.Total) | Evidence truncated: $($Result.Truncated)`r`n`r`n"
         if ($investigationLead) {
             $preview += "Investigation lead, not proof of compromise.`r`n$script:NemesIISIncidentGuidance`r`n" +
-                "Microsoft IIS machine-key guidance: $script:NemesIISMachineKeyUrl`r`n`r`n"
+                "Microsoft machine-key recovery guidance: $script:NemesIISMachineKeyUrl`r`n`r`n"
         }
         if ($details.Count -eq 0) {
             $preview += 'No evidence rows returned. Consult the status and summary; this is not a security pass.'
@@ -297,11 +378,15 @@ function Read-NemesIISLogs {
     param([object[]]$Files, [int]$Limit = 500)
 
     $indicators = New-Object 'System.Collections.Generic.List[object]'
+    $requestShapes = New-Object 'System.Collections.Generic.List[object]'
     $responses = New-Object 'System.Collections.Generic.List[object]'
     $errors500 = New-Object 'System.Collections.Generic.List[object]'
     $statusCounts = @{}
     $groups500 = @{}
     $indicatorCount = 0
+    $requestShapeCount = 0
+    $requestShapeMissingFields = 0
+    $requestShapeRows = 0
     $responseCount = 0
     $error500Count = 0
     $malformed = 0
@@ -337,6 +422,15 @@ function Read-NemesIISLogs {
                     else {
                         $record = [ordered]@{}
                         for ($i = 0; $i -lt $fields.Count; $i++) { $record[$fields[$i]] = $values[$i] }
+                        $requestShapeRows++
+                        if (-not $record.Contains('cs-uri-stem') -or -not $record.Contains('cs-uri-query')) {
+                            $requestShapeMissingFields++
+                        }
+                        $uri = [string]$record['cs-uri-stem'] + '?' + [string]$record['cs-uri-query']
+                        if ($uri -match '\(x\(|/\.\.\?|\\\.\.\\\.\.|%2e%2e|webresource\.axd') {
+                            $requestShapeCount++
+                            Add-NemesIISEvidence $requestShapes $evidence $Limit
+                        }
                         if (-not $record.Contains('sc-status')) {
                             $missingStatus++
                         }
@@ -373,6 +467,8 @@ function Read-NemesIISLogs {
     }
     [pscustomobject]@{
         Indicators = $indicators.ToArray(); IndicatorCount = $indicatorCount
+        RequestShapes = $requestShapes.ToArray(); RequestShapeCount = $requestShapeCount
+        RequestShapeMissingFields = $requestShapeMissingFields; RequestShapeRows = $requestShapeRows
         Responses = $responses.ToArray(); ResponseCount = $responseCount
         Errors500 = $errors500.ToArray(); Error500Count = $error500Count
         StatusSummary = @($statusCounts.GetEnumerator() | Sort-Object Value -Descending |
@@ -472,6 +568,14 @@ function Invoke-NemesIISChecks {
         }
         $cache.Analysis
     }
+    function Get-SharedUpdateScan {
+        if (-not $cache.ContainsKey('UpdateScan')) {
+            try { $cache.UpdateScan = @{ Result = (Get-NemesIISWindowsUpdateScan); Error = $null } }
+            catch { $cache.UpdateScan = @{ Result = $null; Error = $_.Exception.Message } }
+        }
+        if ($cache.UpdateScan.Error) { throw $cache.UpdateScan.Error }
+        $cache.UpdateScan.Result
+    }
     function Get-IISInventory {
         param([string]$Kind)
         if (-not $cache.ContainsKey($Kind)) {
@@ -489,25 +593,59 @@ function Invoke-NemesIISChecks {
         param([string[]]$Paths)
         $rows = New-Object 'System.Collections.Generic.List[object]'
         $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-        $count = 0
-        foreach ($path in @($Paths | Where-Object { $_ } | Sort-Object -Unique)) {
-            $expanded = [Environment]::ExpandEnvironmentVariables($path)
-            if (-not (Test-Path -LiteralPath $expanded -PathType Container)) {
-                throw "Web directory is unavailable: $expanded"
+        $issues = New-Object 'System.Collections.Generic.List[string]'
+        $scanPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $count = 0; $scanned = 0
+        $expandedPaths = @($Paths | Where-Object { $_ } | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) } | Sort-Object -Unique)
+        foreach ($expanded in $expandedPaths) {
+            $available = $false
+            try {
+                $available = Test-Path -LiteralPath $expanded -PathType Container -ErrorAction Stop
             }
-            Get-ChildItem -LiteralPath $expanded -Recurse -File |
-                Where-Object { $_.Extension -in '.aspx', '.ashx', '.asmx' -and $_.LastWriteTime -ge $Options.FileSince } |
-                ForEach-Object {
-                    if ($seen.Add($_.FullName)) {
-                        $count++
-                        Add-NemesIISEvidence $rows ($_ | Select-Object FullName, CreationTime, LastWriteTime, Length) $limit
+            catch { $issues.Add("Could not inspect web directory $expanded : $($_.Exception.Message)") }
+            if ($available) {
+                [void]$scanPaths.Add($expanded)
+                continue
+            }
+            $issues.Add("Configured web directory unavailable: $expanded")
+            if ($expanded -match '(?i)^[a-z]:\\(?:[^\\]+\\)*SMS_CCM(?:\\|$)') {
+                try {
+                    $driveRoots = @(Get-NemesIISFixedDriveRoots)
+                    foreach ($candidate in @(Get-NemesIISSccmWebCandidates -Path $expanded -IISRoots $expandedPaths -DriveRoots $driveRoots)) {
+                        try {
+                            if (Test-Path -LiteralPath $candidate -PathType Container -ErrorAction Stop) {
+                                [void]$scanPaths.Add($candidate)
+                                $issues.Add("Alternative candidate selected, not verified as the IIS mapping: $candidate")
+                            }
+                        }
+                        catch { $issues.Add("Could not inspect alternative $candidate : $($_.Exception.Message)") }
                     }
                 }
+                catch { $issues.Add("Could not discover alternatives for $expanded : $($_.Exception.Message)") }
+            }
+        }
+        foreach ($path in @($scanPaths | Sort-Object)) {
+            try {
+                Get-ChildItem -LiteralPath $path -Recurse -File -ErrorAction Stop |
+                    Where-Object { $_.Extension -in '.aspx', '.ashx', '.asmx' -and $_.LastWriteTime -ge $Options.FileSince } |
+                    ForEach-Object {
+                        if ($seen.Add($_.FullName)) {
+                            $count++
+                            Add-NemesIISEvidence $rows ($_ | Select-Object FullName, CreationTime, LastWriteTime, Length) $limit
+                        }
+                    }
+                $scanned++
+            }
+            catch { $issues.Add("Web directory scan incomplete for $path : $($_.Exception.Message)") }
         }
         $state = 'Completed'
         if ($count -gt 0) { $state = 'Review' }
+        if ($issues.Count -gt 0 -or $scanned -eq 0) { $state = 'Warning' }
+        $summary = "Modified web files are investigation leads, not confirmed web shells. Complete roots scanned=$scanned."
+        if ($issues.Count -gt 0) { $summary += ' Coverage incomplete: ' + ($issues -join ' | ') }
+        if ($scanned -eq 0) { $summary += ' No web root was completely scanned.' }
         New-Outcome -Rows @($rows.ToArray() | Sort-Object LastWriteTime -Descending) -Total $count -Status $state `
-            -Summary 'Modified web files are investigation leads, not confirmed web shells. Scan includes discovered IIS roots.'
+            -Summary $summary
     }
     function Get-ProcessAnalysis {
         if (-not $cache.ContainsKey('Processes')) {
@@ -541,7 +679,11 @@ function Invoke-NemesIISChecks {
     }
 
     Invoke-Check PatchAssessment {
-        $assessment = Get-NemesIISPatchAssessment
+        $assessment = Get-NemesIISPatchAssessment -UpdateScan { Get-SharedUpdateScan }
+        New-Outcome $assessment.Details $assessment.Summary $assessment.Status
+    }
+    Invoke-Check IISPatchAssessment {
+        $assessment = Get-NemesIISIISPatchAssessment -UpdateScan { Get-SharedUpdateScan }
         New-Outcome $assessment.Details $assessment.Summary $assessment.Status
     }
     Invoke-Check Updates {
@@ -567,6 +709,12 @@ function Invoke-NemesIISChecks {
         $a = Get-Analysis
         $state = 'Completed'; if ($a.IndicatorCount -gt 0) { $state = 'Review' }
         New-Outcome $a.Indicators 'String matches are heuristic leads; no matches do not rule out compromise.' $state $a.IndicatorCount
+    }
+    Invoke-Check IISRequestShapes {
+        $a = Get-Analysis
+        $state = 'Completed'; if ($a.RequestShapeCount -gt 0) { $state = 'Review' }
+        if ($a.ParseIssues -gt 0 -or $a.RequestShapeMissingFields -gt 0 -or $a.RequestShapeRows -eq 0) { $state = 'Warning' }
+        New-Outcome $a.RequestShapes "CVE-2026-105519 request shapes are heuristics, not proof; WebResource.axd is often legitimate. Parsed rows=$($a.RequestShapeRows); missing URI fields=$($a.RequestShapeMissingFields). $($a.ParseNote)" $state $a.RequestShapeCount
     }
     Invoke-Check ResponseLines {
         $a = Get-Analysis
@@ -653,5 +801,42 @@ function Invoke-NemesIISChecks {
         $state = 'Completed'; if ($p.PostCount -gt 0) { $state = 'Review' }
         if ($p.Count -eq 0 -or $p.MissingParent -gt 0 -or $p.MissingCommand -gt 0) { $state = 'Warning' }
         New-Outcome $p.Post "IIS child processes since $($Options.FollowUpSince.ToString('yyyy-MM-dd')); this date does not confirm when patching completed. Missing parent fields=$($p.MissingParent); missing IIS command lines=$($p.MissingCommand)." $state $p.PostCount
+    }
+    Invoke-Check WormTasks {
+        $tasks = @(Get-ScheduledTask -TaskPath '\*' -ErrorAction Stop | Where-Object {
+            $_.TaskName -in @('WinDefUpd', 'WinDefUpdBoot')
+        })
+        $rows = @(foreach ($task in $tasks) {
+            $actions = @($task.Actions | ForEach-Object {
+                if ($_.PSObject.Properties['Execute']) {
+                    $arguments = ''
+                    if ($_.PSObject.Properties['Arguments']) { $arguments = [string]$_.Arguments }
+                    "$($_.Execute) $arguments".Trim()
+                }
+                else { '[Non-executable task action; inspect its definition]' }
+            })
+            $userId = ''
+            if ($null -ne $task.Principal -and $task.Principal.PSObject.Properties['UserId']) {
+                $userId = [string]$task.Principal.UserId
+            }
+            [pscustomobject]@{
+                TaskPath = [string]$task.TaskPath; TaskName = [string]$task.TaskName
+                State = [string]$task.State; UserId = $userId; Actions = ($actions -join ' | ')
+            }
+        })
+        $state = 'Completed'; if ($rows.Count -gt 0) { $state = 'Review' }
+        New-Outcome $rows 'Microsoft observed these task names in worm activity. Names alone do not prove compromise; no match does not rule it out.' $state
+    }
+    Invoke-Check DefenderExclusions {
+        $preference = Get-MpPreference -ErrorAction Stop
+        if ($null -eq $preference) { throw 'Microsoft Defender preferences are unavailable.' }
+        $rows = @(foreach ($name in @('ExclusionPath', 'ExclusionProcess', 'ExclusionExtension')) {
+            if (-not $preference.PSObject.Properties[$name]) { throw "Microsoft Defender preference $name is unavailable." }
+            foreach ($value in @($preference.$name | Where-Object { $_ })) {
+                [pscustomobject]@{ Type = $name; Value = [string]$value }
+            }
+        })
+        $state = 'Completed'; if ($rows.Count -gt 0) { $state = 'Review' }
+        New-Outcome $rows 'Review exclusions with your security team, including ASP.NET temporary compilation paths. Many exclusions are legitimate; this does not determine approval, Defender active mode or compromise.' $state
     }
 }

@@ -1,8 +1,8 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 0.9
-- **Release date:** 14 December 2026
+- **Version:** 0.10
+- **Release date:** 16 December 2026
 
 A read-only Windows PowerShell UI based on
 [the original snippets](./snippets%20for%20testing%20and%20verifying%20against%20nemesiss%20CVE.ps1).
@@ -91,8 +91,10 @@ execution policy or satisfy a policy requiring signed scripts.
 Follow your organization's script signing/execution policy; the application
 does not bypass it. PowerShell 7 and non-Windows GUI hosts are not supported.
 Targets need IIS administration tools (`WebAdministration`), DISM PowerShell
-(`Get-WindowsPackage`), and permissions to read IIS files and the Security log.
-Missing modules, access failures and unavailable paths are shown as errors.
+(`Get-WindowsPackage`), ScheduledTasks and Defender cmdlets, and permissions to
+read IIS files, scheduled tasks, Defender settings and the Security log.
+Unavailable modules, access failures and unavailable paths are reported; a
+server using a different antivirus may not provide Defender preferences.
 
 ## Use
 
@@ -116,7 +118,7 @@ Missing modules, access failures and unavailable paths are shown as errors.
    and virtual-directory roots, `C:\inetpub` when present, the original WSUS
    defaults when present, and your additional roots. Absent default WSUS paths
    are reported and are often normal on distribution points.
-5. Run all 18 checks (selected initially), or a subset. Collection runs in a
+5. Run all 22 checks (selected initially), or a subset. Collection runs in a
    background PowerShell runspace; select rows to inspect prepared evidence. Cancel
    retains completed results and labels the report as partial. A new run
    replaces the previous results.
@@ -138,7 +140,9 @@ limit; full matching counts are unchanged.
 
 ## Checks and interpretation
 
-All snippet operations are represented, plus a CVE security update assessment:
+All snippet operations are represented, plus separate .NET and IIS CVE update
+assessments, IIS request-shape leads, known worm-task names and a Defender
+exclusions inventory:
 three update/package inventories;
 log inventory and suspicious strings; raw 500/401/403 matches; W3C status
 counts, 500 details and grouped requests; modified web files; websites and
@@ -146,6 +150,23 @@ virtual directories; additional WSUS roots; latest ten 4688 events; IIS child
 processes; oldest retained 4688 event; and follow-up IIS child processes.
 The two overlapping positional/XML IIS-parent snippets are consolidated into
 one named-XML-field check, avoiding event-version-dependent property indexes.
+
+### IIS paths and partial scans
+
+The checker starts with the physical roots configured in IIS, not a fixed
+ConfigMgr installation path. If an IIS root under `SMS_CCM` is unavailable,
+it also looks for the same relative folder under other IIS-discovered
+`SMS_CCM` roots and under `SMS_CCM` and `Program Files\SMS_CCM` on local fixed
+drives. Each existing alternative is scanned as a **candidate**, not assumed
+to be the active IIS mapping. The missing configured path and candidates are
+shown in the result summary. The registry is not used to guess an IIS mapping.
+
+An unavailable or unreadable root no longer discards other web-file evidence:
+the scan continues, retaining matches and reporting **Warning** with the
+affected paths. This is partial coverage, not a clean result. The bounded
+search cannot find every custom installation; add additional roots manually
+and investigate the actual IIS mapping with your administrator. The tool does
+not modify IIS or move folders.
 
 - **Green - Completed:** collection completed; not a security pass.
 - **Yellow - Review:** evidence or inventory needs human assessment; not confirmed compromise.
@@ -163,6 +184,42 @@ the server is protected or compromised. Unselected checks and checks that
 did not return a result (for example after cancellation) have no colour;
 no overall protection verdict is calculated. Multiple servers produce
 separate results for each selected check.
+
+### Separate IIS vulnerability and worm leads
+
+Microsoft's [December 15 security-blog update](https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/)
+describes a self-propagating worm and a separate IIS vulnerability,
+CVE-2026-105519. Its December 10 Windows IIS update is **separate from** the
+December 8 .NET update for CVE-2026-142748; one does not replace the other.
+Microsoft generally calls for a full server restart, with package-specific
+instructions for hotpatch.
+
+The IIS update check looks for known December 10 IIS update offers and hotfix
+records (KB5143581, KB5143582, KB5143584, KB5143580 and hotpatch KB5143588).
+Both update checks reuse a single configured Windows Update Agent scan. An
+offered fix or missing/incomplete evidence prompts action; a missing record
+is **not proof** of an unpatched server, and an installed record or empty
+scan does not establish protection or supersedence. IIS-update restart status
+is independently **unknown**; the .NET restart assessment does not verify it.
+Confirm both applicable updates and restart requirements with your update
+administrator and the [IIS security update guide](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519).
+
+The request-shape check looks at W3C URI stem and query fields for Microsoft's
+listed cookieless, traversal and `WebResource.axd` patterns. These are broad
+leads: normal `WebResource.axd` traffic can match. Missing URI fields and
+malformed rows produce a coverage warning; encoded variants, unavailable
+logs and other exploit shapes may be missed.
+
+The worm-task check looks across task paths for the exact names `WinDefUpd`
+and `WinDefUpdBoot`, retaining task identity and actions for review. A match
+is an investigation lead, not proof; a missing match does not rule out the
+worm or other persistence. The Defender check inventories configured path,
+process and extension exclusions; many are legitimate and the tool cannot
+determine approval or active antivirus mode. Review exclusions with security
+staff, including ASP.NET temporary compilation paths. Neither check removes
+or changes anything. The tool does not perform Microsoft's complete EDR,
+network, payload-hash or historical persistence hunts; use the linked
+Microsoft guidance and your security tooling for those.
 
 ### CVE security update assessment
 
@@ -240,18 +297,20 @@ required restarts. No findings do not rule out past or present compromise.
 If you suspect a breach, check whether ASP.NET machine keys or other secrets
 may have been exposed. Installing updates does not make previously stolen keys
 safe. Work with your incident response team and application owners to replace
-affected keys and secrets, considering application dependencies.
+affected keys and secrets, considering application dependencies. Coordinate
+containment with your incident response team; patching does not remove existing
+malware or persistence.
 
-[Microsoft's IIS machine-key instructions](https://learn.microsoft.com/en-us/iis/application-frameworks/scenario-build-an-aspnet-website-on-iis/configuring-step-4-configure-application-security#44-machine-key-settings)
-describe how to generate keys for a general ASP.NET application. They are
+[Microsoft's updated machine-key recovery guidance](https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/#step-3-if-compromised-replace-exposed-machine-keys)
+describes replacement for general ASP.NET applications. Its instructions are
 **not Configuration Manager-specific recovery instructions**: confirm the
 supported approach with Microsoft or the application vendor before changing
 ConfigMgr-managed services. Key changes can invalidate authentication cookies
 or disrupt applications; web-farm nodes may need coordinated keys. See also
 [Microsoft's web-farm machine-key guidance](https://learn.microsoft.com/en-us/iis/wmi-provider/machinekeysection-class).
 
-When suspicious-string matches, recently modified web files, or IIS child
-processes are returned, the app displays an investigation-lead notice and
+When suspicious-string matches, recently modified web files, IIS child
+processes, or known worm-task names are returned, the app displays an investigation-lead notice and
 shows this guidance with the corresponding evidence. These are heuristics,
 **not proof of compromise**, and missing or unselected checks do not rule it
 out. HTTP errors, patch warnings and collection errors alone do not trigger
@@ -289,6 +348,9 @@ on a Linux workstation.
 
 Each published code update increments the application version.
 
+- **0.10 - 16 December 2026:** preserve partial web scans and find bounded
+  alternate SCCM roots; add separate IIS update, request-shape, known worm-task
+  and Defender exclusion checks.
 - **0.9 - 14 December 2026:** reword incident advice and link to Microsoft's
   IIS machine-key instructions with application and web-farm cautions.
 - **0.8 - 14 December 2026:** display the version in the main window and add
