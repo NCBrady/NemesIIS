@@ -1,14 +1,15 @@
 # NemesIIS verification checks
 # Author: Niall Brady
-# Version: 1.2
+# Version: 1.3
 # Released: 2026-12-16
 
 Set-StrictMode -Version 2.0
 
-$script:NemesIISVersion = '1.2'
+$script:NemesIISVersion = '1.3'
 $script:NemesIISIncidentGuidance = 'If you suspect a breach, coordinate containment with your incident response team and check whether ASP.NET machine keys or other secrets may have been exposed. Patching does not remove existing malware or persistence, or make previously stolen keys safe. Work with application owners to replace affected keys and secrets, considering application dependencies. Key changes can invalidate authentication cookies or disrupt applications; web-farm nodes may need coordinated keys. Microsoft instructions are general guidance, not Configuration Manager-specific recovery steps; confirm the supported approach before making changes.'
 $script:NemesIISMachineKeyUrl = 'https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/#step-3-if-compromised-replace-exposed-machine-keys'
 $script:NemesIISCMGGuidanceUrl = 'https://learn.microsoft.com/en-us/troubleshoot/mem/configmgr/cloud-services/cve-remediation-site-systems-cmg'
+$script:NemesIISWizUrl = 'https://www.wiz.io/blog/nemesiis-aftermath-agentless-post-exploitation'
 
 $script:NemesIISCheckNames = [ordered]@{
     PatchAssessment = 'CVE security update assessment'
@@ -25,6 +26,7 @@ $script:NemesIISCheckNames = [ordered]@{
     Status500 = 'HTTP 500 request details'
     Status500Groups = 'HTTP 500 grouped requests'
     WebFiles = 'Recently modified IIS web files'
+    AspNetArtifacts = 'ASP.NET compilation artifact leads'
     Websites = 'IIS websites'
     VirtualDirectories = 'IIS virtual directories'
     AdditionalFiles = 'Recently modified WSUS / additional web files'
@@ -390,7 +392,7 @@ function ConvertTo-NemesIISViewResult {
             }
             [pscustomobject]$record
         })
-        $investigationLead = $Result.CheckId -in @('Indicators', 'WebFiles', 'AdditionalFiles',
+        $investigationLead = $Result.CheckId -in @('Indicators', 'WebFiles', 'AspNetArtifacts', 'AdditionalFiles',
             'IISProcesses', 'LoaderProcesses', 'PostPatchProcesses', 'WormTasks') -and $Result.Total -gt 0 -and $Result.Status -ne 'Error'
         $preview = "$Target | $($Result.Check) | $($Result.Status)`r`n$($Result.Summary)`r`n" +
             "Total: $($Result.Total) | Evidence truncated: $($Result.Truncated)`r`n`r`n"
@@ -427,6 +429,121 @@ function Add-NemesIISEvidence {
         [int]$Limit
     )
     if ($List.Count -lt $Limit) { $List.Add($Item) }
+}
+
+function Get-NemesIISDefaultAspNetRoots {
+    if ([string]::IsNullOrWhiteSpace($env:SystemRoot)) { throw 'SystemRoot is unavailable on the target.' }
+    foreach ($framework in @('Framework', 'Framework64')) {
+        foreach ($version in @('v2.0.50727', 'v4.0.30319')) {
+            Join-Path (Join-Path (Join-Path (Join-Path $env:SystemRoot 'Microsoft.NET') $framework) $version) 'Temporary ASP.NET Files'
+        }
+    }
+}
+
+function Read-NemesIISAspNetArtifacts {
+    param([string[]]$DefaultRoots, [string[]]$AdditionalRoots, [int]$Limit)
+    $rows = New-Object 'System.Collections.Generic.List[object]'
+    $issues = New-Object 'System.Collections.Generic.List[string]'
+    $visited = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $pending = New-Object 'System.Collections.Generic.Stack[string]'
+    $scanned = 0; $missingDefaults = 0; $files = 0; $skipped = 0; $total = 0
+    foreach ($root in @($DefaultRoots) + @($AdditionalRoots)) {
+        if ([string]::IsNullOrWhiteSpace($root)) { continue }
+        try {
+            $path = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($root))
+            if (-not (Test-Path -LiteralPath $path -PathType Container -ErrorAction Stop)) {
+                if ($AdditionalRoots -contains $root) { $issues.Add("Additional ASP.NET root unavailable: $path") }
+                else { $missingDefaults++ }
+                continue
+            }
+            $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                $issues.Add("ASP.NET root is a reparse point and was not followed: $path")
+                continue
+            }
+            $pending.Push($item.FullName)
+            $scanned++
+        }
+        catch { $issues.Add("Cannot inspect ASP.NET root $root : $($_.Exception.Message)") }
+    }
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Pop()
+        if (-not $visited.Add($directory)) { continue }
+        try {
+            $entries = @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop)
+        }
+        catch { $issues.Add("Cannot enumerate ASP.NET directory $directory : $($_.Exception.Message)"); continue }
+        foreach ($entry in $entries) {
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                $issues.Add("Reparse point not followed: $($entry.FullName)")
+                continue
+            }
+            if ($entry.PSIsContainer) { $pending.Push($entry.FullName); continue }
+            $isRecord = $entry.Name -like '*.compiled'
+            $isAssembly = $entry.Name -like 'App_Web_*.dll'
+            if (-not $isRecord -and -not $isAssembly) { continue }
+            $maxBytes = if ($isRecord) { 64KB } else { 20MB }
+            try {
+                $stream = [IO.File]::Open($entry.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+                    ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                try {
+                    $length = $stream.Length
+                    if ($length -ge $maxBytes) {
+                        $skipped++; $issues.Add("Artifact exceeds size limit ($maxBytes bytes): $($entry.FullName)")
+                        continue
+                    }
+                    $reader = New-Object IO.BinaryReader($stream)
+                    $bytes = $reader.ReadBytes([int]$length + 1)
+                    if ($bytes.Length -ne $length -or $stream.Length -ne $length) {
+                        $skipped++; $issues.Add("Artifact changed while being read: $($entry.FullName)")
+                        continue
+                    }
+                }
+                finally { $stream.Dispose() }
+                $files++
+                $signature = ''
+                if ($isRecord) {
+                    $memory = New-Object IO.MemoryStream(,$bytes)
+                    $utf8 = New-Object Text.UTF8Encoding($false, $true)
+                    $textReader = New-Object IO.StreamReader($memory, $utf8, $true)
+                    try { $text = $textReader.ReadToEnd() }
+                    finally { $textReader.Dispose() }
+                    if ($text.Contains('<preserve resultType=') -and $text.Contains(' virtualPath="')) {
+                        if ($text -cmatch '(?:[\u201c\u201d\uff02]|&quot;),[0-9]{1,4}\)[\u2028\u2029]') {
+                            $signature = 'Suspicious compiler-directive breakout in build record'
+                        }
+                        elseif ($text -cmatch '[\u2028\u2029]Shared Sub New' -and $text -cmatch '[\u2028\u2029]End Sub') {
+                            $signature = 'Suspicious constructor markers in build record'
+                        }
+                    }
+                }
+                elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0x4d -and $bytes[1] -eq 0x5a) {
+                    foreach ($offset in @(0, 1)) {
+                        if ($bytes.Length -le $offset) { continue }
+                        $text = [Text.Encoding]::Unicode.GetString($bytes, $offset, $bytes.Length - $offset)
+                        if ($text -cmatch '(?s)[\u0022\u201c\u201d\uff02],.{1,4}\)[\u2028\u2029]') {
+                            $signature = 'Suspicious compiler-directive breakout in assembly'; break
+                        }
+                        if ($text -cmatch '[\u2028\u2029]Shared Sub New' -and $text -cmatch '[\u2028\u2029]End Sub') {
+                            $signature = 'Suspicious constructor markers in assembly'; break
+                        }
+                    }
+                }
+                if ($signature) {
+                    $total++
+                    Add-NemesIISEvidence $rows ([pscustomobject]@{
+                        Path = $entry.FullName; Artifact = if ($isRecord) { 'Build record' } else { 'Compiled assembly' }
+                        Signature = $signature; SizeBytes = [long]$length; LastWriteTimeUtc = $entry.LastWriteTimeUtc
+                    }) $Limit
+                }
+            }
+            catch { $skipped++; $issues.Add("Cannot inspect ASP.NET artifact $($entry.FullName) : $($_.Exception.Message)") }
+        }
+    }
+    [pscustomobject]@{
+        Details = $rows.ToArray(); Total = $total; Roots = $scanned; MissingDefaults = $missingDefaults
+        Files = $files; Skipped = $skipped; Issues = $issues.ToArray()
+    }
 }
 
 function Read-NemesIISLogs {
@@ -890,6 +1007,24 @@ function Invoke-NemesIISChecks {
         if (Test-Path -LiteralPath 'C:\inetpub' -PathType Container) { $roots += 'C:\inetpub' }
         if ($roots.Count -eq 0) { throw 'No IIS physical roots found.' }
         Get-WebFiles $roots
+    }
+    Invoke-Check AspNetArtifacts {
+        $extraRoots = @()
+        if ($Options.ContainsKey('AspNetTempPaths')) { $extraRoots = @($Options.AspNetTempPaths) }
+        $defaultRoots = @(); $defaultError = ''
+        try { $defaultRoots = @(Get-NemesIISDefaultAspNetRoots) }
+        catch { $defaultError = $_.Exception.Message }
+        $scan = Read-NemesIISAspNetArtifacts -DefaultRoots $defaultRoots `
+            -AdditionalRoots $extraRoots -Limit $limit
+        $state = 'Completed'
+        if ($scan.Total -gt 0) { $state = 'Review' }
+        if ($scan.Roots -eq 0 -or $scan.Issues.Count -gt 0 -or $defaultError) { $state = 'Warning' }
+        $summary = "ASP.NET roots available=$($scan.Roots); absent default roots=$($scan.MissingDefaults) (some may be normal); artifacts read=$($scan.Files); skipped=$($scan.Skipped). Matches are investigation leads, not proof of compromise. Evidence contains paths and indicators, not payload text. Cached files can be removed or relocated; custom compilation roots and other indicators may be missed. No match does not rule out compromise."
+        if ($defaultError) { $summary += " Default roots unavailable: $defaultError." }
+        if ($scan.Issues.Count -gt 0) {
+            $summary += " Coverage issues=$($scan.Issues.Count); first 20: " + (@($scan.Issues | Select-Object -First 20) -join ' | ')
+        }
+        New-Outcome $scan.Details $summary $state $scan.Total
     }
     Invoke-Check Websites {
         Get-IISInventory 'Sites'

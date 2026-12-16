@@ -21,6 +21,69 @@ function New-TestEvent {
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('NemesIIS-tests-' + [guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $temp)
 try {
+    $aspRoot = Join-Path $temp 'aspnet-artifacts'
+    [void](New-Item -ItemType Directory -Path $aspRoot)
+    $separator = [string][char]0x2028
+    $paragraph = [string][char]0x2029
+    $quotes = @([string][char]0x201c, [string][char]0x201d, [string][char]0xff02, '&quot;')
+    for ($i = 0; $i -lt $quotes.Count; $i++) {
+        $record = '<preserve resultType="1" virtualPath="/test' + $quotes[$i] + ',1)' + $separator + 'private-marker"/>'
+        [IO.File]::WriteAllText((Join-Path $aspRoot "record-$i.compiled"), $record)
+    }
+    $constructors = '<preserve resultType="1" virtualPath="/test' + $paragraph + 'Shared Sub New' + $separator + 'End Sub"/>'
+    [IO.File]::WriteAllText((Join-Path $aspRoot 'constructor.compiled'), $constructors)
+    [IO.File]::WriteAllText((Join-Path $aspRoot 'utf16.compiled'), $constructors, [Text.Encoding]::Unicode)
+    [IO.File]::WriteAllText((Join-Path $aspRoot 'normal.compiled'), '<preserve resultType="1" virtualPath="/default.aspx"/>')
+    [IO.File]::WriteAllText((Join-Path $aspRoot 'partial.compiled'), '<preserve resultType="1" virtualPath="/test' + $separator + 'Shared Sub New"/>')
+    $dllPattern = [Text.Encoding]::Unicode.GetBytes('",12)' + $separator + 'private-marker')
+    [IO.File]::WriteAllBytes((Join-Path $aspRoot 'App_Web_even.dll'), [byte[]](@(0x4d, 0x5a) + $dllPattern))
+    [IO.File]::WriteAllBytes((Join-Path $aspRoot 'App_Web_odd.dll'), [byte[]](@(0x4d, 0x5a, 0xff) + $dllPattern))
+    $dllConstructors = [Text.Encoding]::Unicode.GetBytes($separator + 'Shared Sub New' + $paragraph + 'End Sub')
+    [IO.File]::WriteAllBytes((Join-Path $aspRoot 'App_Web_constructor.dll'), [byte[]](@(0x4d, 0x5a) + $dllConstructors))
+    [IO.File]::WriteAllBytes((Join-Path $aspRoot 'App_Web_not_pe.dll'), [byte[]](@(0x00, 0x00) + $dllPattern))
+    $large = [IO.File]::Create((Join-Path $aspRoot 'oversized.compiled'))
+    try { $large.SetLength(64KB) } finally { $large.Dispose() }
+    [IO.File]::WriteAllBytes((Join-Path $aspRoot 'invalid.compiled'), [byte[]]@(0xff, 0xff, 0xff))
+    $artifacts = Read-NemesIISAspNetArtifacts -DefaultRoots @($aspRoot) -AdditionalRoots @($aspRoot) -Limit 2
+    Assert-Equal $artifacts.Total 9 'Both build-record signatures and aligned or unaligned assembly signatures are detected'
+    Assert-Equal $artifacts.Details.Count 2 'Artifact rows are capped without reducing the total'
+    Assert-Equal $artifacts.Skipped 2 'Oversized and unreadable artifacts are surfaced as incomplete coverage'
+    Assert-True (($artifacts.Issues -join ' ') -match 'size limit') 'Oversized artifact path is reported'
+    Assert-True (($artifacts.Issues -join ' ') -match 'invalid.compiled') 'Invalid text encoding is reported'
+    $allArtifacts = Read-NemesIISAspNetArtifacts -DefaultRoots @($aspRoot) -AdditionalRoots @() -Limit 50
+    Assert-Equal @($allArtifacts.Details | Where-Object Artifact -eq 'Build record').Count 6 'Curly, fullwidth, encoded quotes, UTF-16 records and constructor markers match'
+    Assert-Equal @($allArtifacts.Details | Where-Object Artifact -eq 'Compiled assembly').Count 3 'PE assemblies match at either UTF-16 alignment and on constructor markers'
+    Assert-True (-not ((ConvertTo-Json -InputObject $allArtifacts.Details -Depth 4).Contains('private-marker'))) 'Evidence does not export payload contents'
+    $missingRoot = Read-NemesIISAspNetArtifacts -DefaultRoots @() -AdditionalRoots @((Join-Path $temp 'missing-aspnet')) -Limit 5
+    Assert-True ($missingRoot.Roots -eq 0 -and $missingRoot.Issues.Count -eq 1) 'Missing custom root is explicitly reported'
+    $boundaryRoot = Join-Path $temp 'aspnet-boundaries'
+    [void](New-Item -ItemType Directory -Path $boundaryRoot)
+    $nearLimit = Join-Path $boundaryRoot 'near-limit.compiled'
+    [IO.File]::WriteAllText($nearLimit, $constructors)
+    $file = [IO.File]::OpenWrite($nearLimit)
+    try { $file.SetLength(64KB - 1) } finally { $file.Dispose() }
+    foreach ($case in @(@{ Name = 'at-limit.compiled'; Size = 64KB }, @{ Name = 'App_Web_at-limit.dll'; Size = 20MB })) {
+        $file = [IO.File]::Create((Join-Path $boundaryRoot $case.Name))
+        try { $file.SetLength($case.Size) } finally { $file.Dispose() }
+    }
+    $boundary = Read-NemesIISAspNetArtifacts -DefaultRoots @($boundaryRoot) -AdditionalRoots @() -Limit 5
+    Assert-True ($boundary.Total -eq 1 -and $boundary.Skipped -eq 2) 'Exact record and assembly size limits are enforced without skipping a valid smaller record'
+    $deniedDirectory = Join-Path $aspRoot 'restricted'
+    [void](New-Item -ItemType Directory -Path $deniedDirectory)
+    $realArtifactScan = ${function:Read-NemesIISAspNetArtifacts}
+    & {
+        function Get-ChildItem {
+            param($LiteralPath, [switch]$Force, $ErrorAction)
+            if ($LiteralPath -eq $deniedDirectory) { throw 'Mock directory access denied' }
+            Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $LiteralPath -Force:$Force -ErrorAction $ErrorAction
+        }
+        $partial = & $realArtifactScan -DefaultRoots @($aspRoot) -AdditionalRoots @() -Limit 50
+        Assert-True ($partial.Total -eq 9 -and ($partial.Issues -join ' ') -match 'access denied') 'Unreadable subdirectory does not discard other findings'
+    }
+    $emptyAspRoot = Join-Path $temp 'empty-aspnet'
+    [void](New-Item -ItemType Directory -Path $emptyAspRoot)
+    Write-Output 'PASS: ASP.NET build-record and assembly indicators, encodings, limits and coverage'
+
     $log = Join-Path $temp 'fixture.log'
     @'
 #Fields: date time c-ip cs-method cs-uri-stem cs-uri-query sc-status sc-substatus sc-win32-status
@@ -229,6 +292,10 @@ GET /missing-query 200
         param([switch]$Online)
         [pscustomobject]@{ PackageName = 'NetFx-test'; PackageState = 'Installed' }
     }
+    function Get-NemesIISDefaultAspNetRoots {
+        if ($script:aspDefaultFailure) { throw 'Mock default root discovery failure' }
+        $emptyAspRoot
+    }
     function Get-NemesIISCMGInventory {
         if ($script:cmgMode -eq 'Denied') { throw 'Mock provider access denied' }
         $gateways = @()
@@ -292,7 +359,7 @@ GET /missing-query 200
     }
     $script:eventFailure = ''; $script:hotfixMode = ''; $script:scanMode = ''; $script:scanCalls = 0
     $script:historicalEvents = @(); $script:eventQueries = @(); $script:failedEventId = 0; $script:historicalEmptyMode = $false
-    $script:taskMode = ''; $script:defenderMode = ''; $script:cmgMode = ''
+    $script:taskMode = ''; $script:defenderMode = ''; $script:cmgMode = ''; $script:aspDefaultFailure = $false
     $script:bootMode = ''; $script:osBuild = '20348'; $script:productType = 3
     $script:lastBoot = [datetime]'2026-12-13T08:00:00'; $script:cimCalls = 0
     $webFile = Join-Path $temp 'test.aspx'
@@ -305,7 +372,7 @@ GET /missing-query 200
         EventSince = [datetime]'2026-11-01'; FollowUpSince = [datetime]'2026-12-09'
     }
     $results = @(Invoke-NemesIISChecks $options)
-    Assert-Equal $results.Count 26 'All checks, including CMG inventory, are represented'
+    Assert-Equal $results.Count 27 'All checks, including ASP.NET artifact scanning, are represented'
     Assert-Equal $script:scanCalls 1 'Both update assessments share one Windows Update scan'
     Assert-Equal @($results | Where-Object Status -eq 'Error').Count 0 'All checks execute with mocked server APIs'
     $updates = $results | Where-Object CheckId -eq 'Updates'
@@ -322,7 +389,24 @@ GET /missing-query 200
     Assert-Equal ($results | Where-Object CheckId -eq 'PatchAssessment').Status 'Warning' 'Empty update scan never claims protection'
     $shapeCheck = $results | Where-Object CheckId -eq 'IISRequestShapes'
     Assert-True ($shapeCheck.Status -eq 'Warning' -and $shapeCheck.Total -eq 3) 'Request-shape check retains matches and warns about incomplete URI fields'
-    Write-Output 'PASS: All 26 checks, shared update scan, date windows and incomplete evidence'
+    Write-Output 'PASS: All 27 checks, shared update scan, date windows and incomplete evidence'
+
+    $aspOptions = $options.Clone(); $aspOptions.CheckIds = @('AspNetArtifacts'); $aspOptions.AspNetTempPaths = @($aspRoot)
+    $aspResult = @(Invoke-NemesIISChecks $aspOptions)[0]
+    Assert-True ($aspResult.Total -eq 9 -and $aspResult.Truncated -and $aspResult.Status -eq 'Warning') 'Artifact result preserves positive matches alongside coverage gaps'
+    $aspView = ConvertTo-NemesIISViewResult -Result $aspResult -Target 'localhost'
+    Assert-True $aspView.InvestigationLead 'Artifact matches surface incident guidance even with partial coverage'
+    Assert-True ($aspView.EvidenceText -notmatch 'private-marker') 'Artifact preview omits payload text'
+    $aspOptions.AspNetTempPaths = @((Join-Path $temp 'missing-aspnet'))
+    $aspMissing = @(Invoke-NemesIISChecks $aspOptions)[0]
+    Assert-True ($aspMissing.Status -eq 'Warning' -and $aspMissing.Summary -match 'Additional ASP.NET root unavailable') 'Unavailable custom scan paths warn without hiding other roots'
+    $aspOptions.AspNetTempPaths = @()
+    $aspClean = @(Invoke-NemesIISChecks $aspOptions)[0]
+    Assert-True ($aspClean.Status -eq 'Completed' -and $aspClean.Total -eq 0 -and $aspClean.Summary -match 'No match does not rule out compromise') 'Empty scan is not presented as proof of protection'
+    $script:aspDefaultFailure = $true; $aspOptions.AspNetTempPaths = @($aspRoot)
+    $aspPartial = @(Invoke-NemesIISChecks $aspOptions)[0]
+    Assert-True ($aspPartial.Total -eq 9 -and $aspPartial.Status -eq 'Warning' -and $aspPartial.Summary -match 'Mock default root discovery failure') 'Default root failure does not hide custom-root matches'
+    $script:aspDefaultFailure = $false
 
     $cmgOptions = $options.Clone(); $cmgOptions.CheckIds = @('CMGInventory')
     $script:cmgMode = 'Found'
@@ -657,6 +741,13 @@ GET /missing-query 200
     $ns = New-Object System.Xml.XmlNamespaceManager($markup.NameTable)
     $ns.AddNamespace('w', 'http://schemas.microsoft.com/winfx/2006/xaml/presentation')
     $ns.AddNamespace('x', 'http://schemas.microsoft.com/winfx/2006/xaml')
+    Assert-True ($null -ne $markup.SelectSingleNode("//w:TextBox[@x:Name='AspNetTempPaths']", $ns)) 'Custom ASP.NET cache input is available'
+    $runNode = $ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+            $node.Expression.Extent.Text -eq '$controls.Run' -and $node.Member.Value -eq 'Add_Click'
+    }, $true)
+    Assert-True ($runNode.Extent.Text.Contains('$controls.AspNetTempPaths.Text')) 'Run action passes custom ASP.NET roots to the worker'
     $versionLabel = $markup.SelectSingleNode("//w:TextBlock[@x:Name='VersionLabel']", $ns)
     Assert-Equal $versionLabel.GetAttribute('Grid.Column') '1' 'Version occupies the right-hand status column'
     Assert-Equal $versionLabel.GetAttribute('HorizontalAlignment') 'Right' 'Version is aligned to the bottom right'
@@ -707,6 +798,7 @@ GET /missing-query 200
     Assert-Equal ([regex]::Matches($aboutSource, 'Niall Brady')).Count 1 'About uses the full name only on the Author line'
     Assert-True ($aboutSource.Contains("Niall's article describes")) 'About uses casual article attribution'
     Assert-True ($aboutSource.Contains('$script:NemesIISCMGGuidanceUrl')) 'About links directly to the Microsoft CMG guidance'
+    Assert-True ($aboutSource.Contains('$script:NemesIISWizUrl')) 'About links to the artifact research'
     $workerAssignment = $ast.Find({
         param($node)
         $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$workerScript'
@@ -791,10 +883,29 @@ GET /missing-query 200
         Assert-Equal $roundTrip.IncidentGuidance $script:NemesIISIncidentGuidance 'Actual JSON report includes incident guidance'
         Assert-Equal $roundTrip.MachineKeyGuidanceUrl $script:NemesIISMachineKeyUrl 'Actual JSON report includes the Microsoft instructions'
         Assert-Equal $roundTrip.CMGGuidanceUrl $script:NemesIISCMGGuidanceUrl 'Actual JSON report includes Microsoft CMG guidance'
+        Assert-Equal $roundTrip.AspNetArtifactResearchUrl $script:NemesIISWizUrl 'Actual JSON report includes artifact research'
         Assert-True $roundTrip.Results[0].InvestigationLead 'JSON report identifies investigation leads'
         Assert-True ($null -eq $roundTrip.Results[0].PSObject.Properties['EvidenceText']) 'JSON export omits the preview only'
     }
     finally { $pipeline.Dispose() }
+
+    $savedSystemRoot = [Environment]::GetEnvironmentVariable('SystemRoot')
+    $aspPipeline = [powershell]::Create()
+    try {
+        [Environment]::SetEnvironmentVariable('SystemRoot', $temp)
+        $workerAspOptions = $options.Clone()
+        $workerAspOptions.CheckIds = @('AspNetArtifacts'); $workerAspOptions.AspNetTempPaths = @($aspRoot)
+        [void]$aspPipeline.AddScript($worker.ToString()).AddArgument((Join-Path $PSScriptRoot 'NemesIIS.Checks.ps1')).
+            AddArgument(@('localhost')).AddArgument($workerAspOptions)
+        $workerAspResults = @($aspPipeline.Invoke())
+        Assert-Equal $aspPipeline.Streams.Error.Count 0 'Artifact scan completes in the actual background worker'
+        Assert-True ($workerAspResults.Count -eq 1 -and $workerAspResults[0].Total -eq 9 -and $workerAspResults[0].InvestigationLead) 'Worker collects custom cache matches and exposes incident guidance'
+        Assert-True ((ConvertTo-Json -InputObject $workerAspResults[0].Details -Depth 5) -notmatch 'private-marker') 'Worker evidence never exports fixture payload contents'
+    }
+    finally {
+        $aspPipeline.Dispose()
+        [Environment]::SetEnvironmentVariable('SystemRoot', $savedSystemRoot)
+    }
 
     $decoratedDate = [datetime]'2026-12-12'
     $decoratedDate = Add-Member -InputObject $decoratedDate -MemberType ScriptProperty -Name UnsafeGetter `

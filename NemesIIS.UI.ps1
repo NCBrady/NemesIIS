@@ -3,7 +3,7 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 1.2
+Version: 1.3
 Released: 2026-12-16
 Run in elevated Windows PowerShell 5.1 with -STA.
 #>
@@ -71,6 +71,8 @@ $securityBlogUrl = 'https://www.microsoft.com/en-us/security/blog/2026/12/11/cri
         <TextBox x:Name="LogPath" Text="C:\inetpub\logs\LogFiles" Margin="0,4,0,6"/>
         <TextBlock Text="Additional web roots (one target-server path per line)"/>
         <TextBox x:Name="AdditionalPaths" Height="45" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" Margin="0,4,0,6"/>
+        <TextBlock Text="Additional ASP.NET temporary roots (optional, one path per line)"/>
+        <TextBox x:Name="AspNetTempPaths" Height="45" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" Margin="0,4,0,6"/>
       </StackPanel>
       <Grid Grid.Column="1">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -180,7 +182,7 @@ $securityBlogUrl = 'https://www.microsoft.com/en-us/security/blog/2026/12/11/cri
 '@
 $window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
 $controls = @{}
-foreach ($name in @('Servers', 'Role', 'LogPath', 'AdditionalPaths', 'PatchSince', 'FileSince',
+foreach ($name in @('Servers', 'Role', 'LogPath', 'AdditionalPaths', 'AspNetTempPaths', 'PatchSince', 'FileSince',
         'EventSince', 'FollowUpSince', 'DetailLimit', 'Checks', 'Run', 'Cancel', 'Export', 'Incident', 'About',
         'Results', 'Details', 'Status', 'IncidentNotice', 'VersionLabel')) {
     $controls[$name] = $window.FindName($name)
@@ -213,7 +215,7 @@ function Show-AppError {
 }
 function Set-Running {
     param([bool]$Running)
-    foreach ($name in @('Run', 'Servers', 'Role', 'LogPath', 'AdditionalPaths', 'PatchSince',
+    foreach ($name in @('Run', 'Servers', 'Role', 'LogPath', 'AdditionalPaths', 'AspNetTempPaths', 'PatchSince',
             'FileSince', 'EventSince', 'FollowUpSince', 'DetailLimit', 'Checks')) {
         $controls[$name].IsEnabled = -not $Running
     }
@@ -341,6 +343,8 @@ $controls.Run.Add_Click({
             FollowUpSince = [datetime]$controls.FollowUpSince.SelectedDate
             AdditionalPaths = @($controls.AdditionalPaths.Text -split '\r?\n' |
                 ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            AspNetTempPaths = @($controls.AspNetTempPaths.Text -split '\r?\n' |
+                ForEach-Object { $_.Trim() } | Where-Object { $_ })
         }
         $state.Results.Clear(); $state.Seen = 0; $state.ErrorsSeen = 0
         $controls.IncidentNotice.Visibility = 'Collapsed'
@@ -446,6 +450,7 @@ $controls.Export.Add_Click({
                 IncidentGuidance = $script:NemesIISIncidentGuidance
                 MachineKeyGuidanceUrl = $script:NemesIISMachineKeyUrl
                 CMGGuidanceUrl = $script:NemesIISCMGGuidanceUrl
+                AspNetArtifactResearchUrl = $script:NemesIISWizUrl
                 Results = @($state.Results | Select-Object * -ExcludeProperty EvidenceText)
             }
             ConvertTo-Json -InputObject $report -Depth 12 |
@@ -482,6 +487,8 @@ Microsoft also describes a self-propagating worm and a separate IIS vulnerabilit
 
 The CMG inventory uses Configuration Manager access on a site server. It does not check Azure instance builds, enhanced security or CMG health. If a CMG is present, follow Microsoft's CMG guidance before considering an OS upgrade.
 
+The ASP.NET artifact check looks for suspicious compiled build records and assemblies. It does not export their contents. Cache cleanup, custom locations and other variants can prevent detection.
+
 Niall's article describes unauthenticated exploitation of IIS / ASP.NET on .NET Framework through crafted HTTP request paths and reports active attacks. SCCM primary servers and distribution points hosting IIS should be assessed.
 
 Microsoft's December 8, 2026 article KB5139776 covers .NET Framework 3.5, 4.8 and 4.8.1 on Windows Server 2022. It links to KB5137287 (3.5/4.8) and KB5137284 (3.5/4.8.1). Other Windows Server versions require their applicable updates; this app does not infer protection from a date or a single KB.
@@ -494,6 +501,7 @@ No exploits, patch installation or server configuration changes are performed. R
     foreach ($link in @(@{ Label = 'Open Microsoft update article'; Url = $microsoftUrl },
             @{ Label = 'Open Microsoft security and worm guidance'; Url = $securityBlogUrl },
             @{ Label = 'Open Microsoft CMG remediation guidance'; Url = $script:NemesIISCMGGuidanceUrl },
+            @{ Label = 'Open Wiz ASP.NET artifact research'; Url = $script:NemesIISWizUrl },
             @{ Label = "Open Niall's windows-noob article"; Url = $blogUrl })) {
         $button = New-Object Windows.Controls.Button
         $button.Content = $link.Label; $button.Tag = $link.Url

@@ -1,7 +1,7 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 1.2
+- **Version:** 1.3
 - **Release date:** 16 December 2026
 
 A read-only Windows PowerShell UI based on
@@ -55,7 +55,7 @@ Subsequent launches of the same approved copy do not need another download-trust
 prompt. A fresh downloaded ZIP may need approval again.
 
 If version 1.1 reports "The system cannot find the path specified," download
-and extract version 1.2: version 1.1 referenced the wrong PowerShell folder.
+and extract version 1.2 or newer: version 1.1 referenced the wrong PowerShell folder.
 
 Windows can still display its own download/SmartScreen warning before the
 launcher starts; follow your organization's approval process. If policy blocks
@@ -122,11 +122,14 @@ server using a different antivirus may not provide Defender preferences.
    and virtual-directory roots, `C:\inetpub` when present, the original WSUS
    defaults when present, and your additional roots. Absent default WSUS paths
    are reported and are often normal on distribution points.
-5. Run all 26 checks (selected initially), or a subset. Collection runs in a
+5. Optionally add custom ASP.NET compilation cache directories under
+   **Additional ASP.NET temporary roots**. The four standard Framework and
+   Framework64 .NET 2.0 and 4.0 temporary roots are checked automatically.
+6. Run all 27 checks (selected initially), or a subset. Collection runs in a
    background PowerShell runspace; select rows to inspect prepared evidence. Cancel
    retains completed results and labels the report as partial. A new run
    replaces the previous results.
-6. Export a JSON report containing metadata, targets, options, run status,
+7. Export a JSON report containing metadata, targets, options, run status,
    check summaries, counts and evidence. Reports may contain sensitive paths,
    client IPs, log content and process command lines; protect them appropriately.
 
@@ -145,9 +148,9 @@ limit; full matching counts are unchanged.
 ## Checks and interpretation
 
 All snippet operations are represented, plus separate .NET and IIS CVE update
-assessments, CMG inventory, IIS request-shape leads, known worm-task names, a
-Defender exclusions inventory and historical process, task-creation and
-Defender-change hunts:
+assessments, CMG inventory, ASP.NET compilation artifact leads, IIS
+request-shape leads, known worm-task names, a Defender exclusions inventory
+and historical process, task-creation and Defender-change hunts:
 three update/package inventories;
 log inventory and suspicious strings; raw 500/401/403 matches; W3C status
 counts, 500 details and grouped requests; modified web files; websites and
@@ -155,6 +158,32 @@ virtual directories; additional WSUS roots; latest ten 4688 events; IIS child
 processes; oldest retained 4688 event; and follow-up IIS child processes.
 The two overlapping positional/XML IIS-parent snippets are consolidated into
 one named-XML-field check, avoiding event-version-dependent property indexes.
+
+### ASP.NET compilation artifact leads
+
+Inspired by [Wiz's post-exploitation research](https://www.wiz.io/blog/nemesiis-aftermath-agentless-post-exploitation),
+this read-only check searches retained `.compiled` build records and
+`App_Web_*.dll` assemblies for compiler-directive breakout or constructor
+markers. These can provide leads even when no child process was created.
+Results include the path, indicator and file metadata, **not the original
+payload or secrets**. Work with incident responders to preserve and examine
+the original artifacts; a match is not by itself a compromise verdict.
+
+The check searches the standard `%SystemRoot%\Microsoft.NET\Framework` and
+`Framework64` temporary ASP.NET directories for .NET 2.0 and 4.0, plus any
+additional roots entered in the UI. Absent standard directories can be normal;
+missing custom roots, unreadable files, reparse points, files whose size changes
+while being read, and oversized artifacts are reported as coverage gaps.
+Records must be smaller
+than 64 KB and assemblies smaller than 20 MB; assemblies must begin with an
+`MZ` header. The summary shows at most the first 20 coverage issues. The scan
+can take time on large caches, and its files may change while IIS is running.
+
+Compiled caches can be cleaned, relocated or use other encodings or payload
+variants. No matches do **not** exclude exploitation, stolen machine keys or
+compromise. This check does not read key configuration, rotate keys, remove
+files or establish whether a payload ran. If compromise is suspected, use the
+incident guidance and coordinate preservation and remediation.
 
 ### Cloud management gateway (CMG)
 
@@ -386,7 +415,7 @@ ConfigMgr-managed services. Key changes can invalidate authentication cookies
 or disrupt applications; web-farm nodes may need coordinated keys. See also
 [Microsoft's web-farm machine-key guidance](https://learn.microsoft.com/en-us/iis/wmi-provider/machinekeysection-class).
 
-When suspicious-string matches, recently modified web files, IIS child
+When suspicious-string matches, recently modified web files, ASP.NET artifact leads, IIS child
 processes, or known worm-task names are returned, the app displays an investigation-lead notice and
 shows this guidance with the corresponding evidence. These are heuristics,
 **not proof of compromise**, and missing or unselected checks do not rule it
@@ -416,7 +445,7 @@ Run the portable, mocked regression checks with:
 pwsh -NoProfile -File .\NemesIIS.Tests.ps1
 ```
 
-These validate collection logic using mocked CMG inventory, update results and event records, without contacting
+These validate artifact scanning with synthetic files and collection logic using mocked CMG inventory, update results and event records, without contacting
 or modifying servers. Real Configuration Manager provider/module access, WPF rendering,
 Windows Update Agent scans, IIS/DISM access and domain remoting require Windows validation; they cannot be verified
 on a Linux workstation.
@@ -426,6 +455,8 @@ on a Linux workstation.
 Each published code update increments the application version: 1.0 through
 1.9, then 2.0 through 2.9, and so on.
 
+- **1.3 - 16 December 2026:** add ASP.NET compilation artifact indicators
+  and custom cache roots, without exporting payload contents.
 - **1.2 - 16 December 2026:** fix the launcher path to Windows PowerShell;
   report a clear error if that executable is unavailable.
 - **1.1 - 16 December 2026:** add site-scoped CMG inventory and Microsoft's
