@@ -1,7 +1,7 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 1.1
+- **Version:** 1.2
 - **Release date:** 16 December 2026
 
 A read-only Windows PowerShell UI based on
@@ -53,6 +53,9 @@ launcher/UI/checks files, and only after approval. It does not unblock unrelated
 files, install certificates, or change execution policy, WinRM or IIS.
 Subsequent launches of the same approved copy do not need another download-trust
 prompt. A fresh downloaded ZIP may need approval again.
+
+If version 1.1 reports "The system cannot find the path specified," download
+and extract version 1.2: version 1.1 referenced the wrong PowerShell folder.
 
 Windows can still display its own download/SmartScreen warning before the
 launcher starts; follow your organization's approval process. If policy blocks
@@ -423,6 +426,8 @@ on a Linux workstation.
 Each published code update increments the application version: 1.0 through
 1.9, then 2.0 through 2.9, and so on.
 
+- **1.2 - 16 December 2026:** fix the launcher path to Windows PowerShell;
+  report a clear error if that executable is unavailable.
 - **1.1 - 16 December 2026:** add site-scoped CMG inventory and Microsoft's
   CMG remediation guidance; leave Azure instance protection status unknown.
 - **1.0 - 16 December 2026:** add IIS downloader/loader process leads,

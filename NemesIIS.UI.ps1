@@ -3,7 +3,7 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 1.1
+Version: 1.2
 Released: 2026-12-16
 Run in elevated Windows PowerShell 5.1 with -STA.
 #>

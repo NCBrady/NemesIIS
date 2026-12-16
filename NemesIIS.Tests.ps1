@@ -925,6 +925,14 @@ function Invoke-Command {
     $launcherPath = Join-Path $PSScriptRoot 'Start-NemesIIS.cmd'
     $launcherLines = Get-Content -LiteralPath $launcherPath
     $commandLine = $launcherLines | Where-Object { $_ -match ' -Command "' }
+    Assert-True ($launcherLines -contains 'set "NEMESIIS_POWERSHELL=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"') 'Launcher uses the fixed Windows PowerShell installation path, independently of the app version'
+    Assert-True ($commandLine.StartsWith('"%NEMESIIS_POWERSHELL%" ')) 'Launcher invokes the verified Windows PowerShell path'
+    Assert-True ($launcherLines -contains 'if not exist "%NEMESIIS_POWERSHELL%" (') 'Missing Windows PowerShell produces an explicit launcher error'
+    Assert-True ($launcherLines -contains "title NemesIIS v$script:NemesIISVersion launcher") 'Launcher title uses the current application version'
+    if ($env:OS -eq 'Windows_NT') {
+        $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        Assert-True (Test-Path -LiteralPath $windowsPowerShell -PathType Leaf) 'Windows PowerShell executable exists on the test machine'
+    }
     Assert-True ($commandLine.Length -lt 8191) 'Launcher stays within Windows command-line length limit'
     $commandText = $commandLine.Substring($commandLine.IndexOf(' -Command "') + 11)
     $commandText = $commandText.Substring(0, $commandText.Length - 1)
@@ -939,7 +947,7 @@ function Invoke-Command {
     }, $true)
     & {
         foreach ($definition in $launchFunctions) { . ([scriptblock]::Create($definition.Extent.Text)) }
-        $fixture = Join-Path $temp 'launcher-fixture'
+        $fixture = Join-Path $temp 'launcher fixture (6)'
         [void](New-Item -ItemType Directory -Path $fixture)
         $marker = Join-Path $fixture 'launched.txt'
         $files = @('Start-NemesIIS.cmd', 'NemesIIS.UI.ps1', 'NemesIIS.Checks.ps1' |
