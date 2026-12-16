@@ -1,17 +1,19 @@
 # NemesIIS verification checks
 # Author: Niall Brady
-# Version: 1.0
+# Version: 1.1
 # Released: 2026-12-16
 
 Set-StrictMode -Version 2.0
 
-$script:NemesIISVersion = '1.0'
+$script:NemesIISVersion = '1.1'
 $script:NemesIISIncidentGuidance = 'If you suspect a breach, coordinate containment with your incident response team and check whether ASP.NET machine keys or other secrets may have been exposed. Patching does not remove existing malware or persistence, or make previously stolen keys safe. Work with application owners to replace affected keys and secrets, considering application dependencies. Key changes can invalidate authentication cookies or disrupt applications; web-farm nodes may need coordinated keys. Microsoft instructions are general guidance, not Configuration Manager-specific recovery steps; confirm the supported approach before making changes.'
 $script:NemesIISMachineKeyUrl = 'https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/#step-3-if-compromised-replace-exposed-machine-keys'
+$script:NemesIISCMGGuidanceUrl = 'https://learn.microsoft.com/en-us/troubleshoot/mem/configmgr/cloud-services/cve-remediation-site-systems-cmg'
 
 $script:NemesIISCheckNames = [ordered]@{
     PatchAssessment = 'CVE security update assessment'
     IISPatchAssessment = 'Separate IIS CVE update assessment'
+    CMGInventory = 'Cloud management gateway inventory'
     Updates = 'Updates installed since patch release'
     Packages = '.NET and rollup package inventory'
     RecentUpdates = 'Last 15 installed updates'
@@ -35,6 +37,56 @@ $script:NemesIISCheckNames = [ordered]@{
     TaskCreationEvents = 'Scheduled task creation events (4698 / 106)'
     DefenderExclusions = 'Microsoft Defender exclusions inventory'
     DefenderExclusionEvents = 'Defender exclusion change events (5007)'
+}
+
+function Get-NemesIISCMGInventory {
+    $locations = @(Get-CimInstance -Namespace 'root\sms' -ClassName SMS_ProviderLocation -ErrorAction Stop |
+        Where-Object { $_.ProviderForLocalSite })
+    if ($locations.Count -ne 1) {
+        throw "Expected one local site provider location; found $($locations.Count). Run this check on a Configuration Manager site server."
+    }
+    $siteCode = [string]$locations[0].SiteCode
+    $provider = [string]$locations[0].Machine
+    if ($siteCode -notmatch '^[A-Za-z0-9]{3}$' -or [string]::IsNullOrWhiteSpace($provider)) {
+        throw 'The local SMS provider location has an invalid site code or missing provider server.'
+    }
+    if (-not (Get-Module -Name ConfigurationManager)) {
+        $modulePath = ''
+        if ($env:SMS_ADMIN_UI_PATH) {
+            $candidate = Join-Path $env:SMS_ADMIN_UI_PATH '..\ConfigurationManager.psd1'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $modulePath = $candidate }
+        }
+        if (-not $modulePath) { $modulePath = 'ConfigurationManager' }
+        Import-Module $modulePath -ErrorAction Stop
+    }
+    $originalLocation = Get-Location
+    $created = $false
+    try {
+        $drive = Get-PSDrive -Name $siteCode -ErrorAction SilentlyContinue
+        if ($null -eq $drive) {
+            $drive = New-PSDrive -Name $siteCode -PSProvider CMSite -Root $provider -Scope Local -ErrorAction Stop
+            $created = $true
+        }
+        if ($drive.Provider.Name -ne 'CMSite') { throw "The $siteCode drive exists but is not a Configuration Manager site drive." }
+        Set-Location -LiteralPath ($siteCode + ':') -ErrorAction Stop
+        $items = @(Get-CMCloudManagementGateway -ErrorAction Stop)
+        $rows = @(foreach ($item in $items) {
+            $values = @{}
+            foreach ($name in @('Name', 'Fqdn', 'ServiceCName', 'AzureServiceID')) {
+                $property = $item.PSObject.Properties[$name]
+                $values[$name] = if ($null -ne $property) { [string]$property.Value } else { '' }
+            }
+            [pscustomobject]@{
+                SiteCode = $siteCode; Provider = [string]$drive.Root; Name = $values.Name
+                Fqdn = $values.Fqdn; ServiceCName = $values.ServiceCName; AzureServiceID = $values.AzureServiceID
+            }
+        })
+        [pscustomobject]@{ SiteCode = $siteCode; Provider = [string]$drive.Root; Gateways = $rows }
+    }
+    finally {
+        Set-Location -LiteralPath $originalLocation.Path -ErrorAction Stop
+        if ($created) { Remove-PSDrive -Name $siteCode -Scope Local -ErrorAction Stop }
+    }
 }
 
 function Get-NemesIISWindowsUpdateScan {
@@ -749,6 +801,29 @@ function Invoke-NemesIISChecks {
     Invoke-Check IISPatchAssessment {
         $assessment = Get-NemesIISIISPatchAssessment -UpdateScan { Get-SharedUpdateScan }
         New-Outcome $assessment.Details $assessment.Summary $assessment.Status
+    }
+    Invoke-Check CMGInventory {
+        try {
+            $inventory = Get-NemesIISCMGInventory
+            $rows = @($inventory.Gateways)
+            $summary = "Site $($inventory.SiteCode), provider $($inventory.Provider): $($rows.Count) CMG record(s) visible to this account. "
+            if ($rows.Count -gt 0) {
+                $summary += 'CMG instance patch, image, enhanced security and health status are UNKNOWN. Verify every VMSS instance in CloudMgr.log or Azure. Microsoft warns to enable CMG enhanced security before Start OS Upgrade; the upgrade restarts instances and has no automatic rollback. Check prerequisites and plan a maintenance window: ' + $script:NemesIISCMGGuidanceUrl
+                $state = 'Review'
+                if (@($rows | Where-Object { -not $_.Name -and -not $_.Fqdn -and -not $_.ServiceCName -and -not $_.AzureServiceID }).Count -gt 0) {
+                    $state = 'Warning'
+                    $summary += ' One or more CMG records have no readable identity.'
+                }
+            }
+            else {
+                $summary += 'No CMG was returned for this site and account; RBAC and site scope may limit visibility. Confirm in the Configuration Manager console and check other sites.'
+                $state = 'Warning'
+            }
+            New-Outcome $rows $summary $state
+        }
+        catch {
+            New-Outcome @() ("CMG presence UNKNOWN: $($_.Exception.Message) Run locally on a site server with the Configuration Manager console/module, SMS Provider access and appropriate Configuration Manager permissions. Remote collection may require provider access beyond the first hop. Guidance: " + $script:NemesIISCMGGuidanceUrl) 'Warning'
+        }
     }
     Invoke-Check Updates {
         $rows = @(Get-HotFix | Where-Object { $_.InstalledOn -ge $Options.PatchSince } |

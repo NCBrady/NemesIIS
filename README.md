@@ -1,7 +1,7 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 1.0
+- **Version:** 1.1
 - **Release date:** 16 December 2026
 
 A read-only Windows PowerShell UI based on
@@ -119,7 +119,7 @@ server using a different antivirus may not provide Defender preferences.
    and virtual-directory roots, `C:\inetpub` when present, the original WSUS
    defaults when present, and your additional roots. Absent default WSUS paths
    are reported and are often normal on distribution points.
-5. Run all 25 checks (selected initially), or a subset. Collection runs in a
+5. Run all 26 checks (selected initially), or a subset. Collection runs in a
    background PowerShell runspace; select rows to inspect prepared evidence. Cancel
    retains completed results and labels the report as partial. A new run
    replaces the previous results.
@@ -142,8 +142,9 @@ limit; full matching counts are unchanged.
 ## Checks and interpretation
 
 All snippet operations are represented, plus separate .NET and IIS CVE update
-assessments, IIS request-shape leads, known worm-task names, a Defender
-exclusions inventory and historical process, task-creation and Defender-change hunts:
+assessments, CMG inventory, IIS request-shape leads, known worm-task names, a
+Defender exclusions inventory and historical process, task-creation and
+Defender-change hunts:
 three update/package inventories;
 log inventory and suspicious strings; raw 500/401/403 matches; W3C status
 counts, 500 details and grouped requests; modified web files; websites and
@@ -151,6 +152,46 @@ virtual directories; additional WSUS roots; latest ten 4688 events; IIS child
 processes; oldest retained 4688 event; and follow-up IIS child processes.
 The two overlapping positional/XML IIS-parent snippets are consolidated into
 one named-XML-field check, avoiding event-version-dependent property indexes.
+
+### Cloud management gateway (CMG)
+
+The **Cloud management gateway inventory** check uses the local site server's
+`SMS_ProviderLocation`, the Configuration Manager PowerShell module and
+Microsoft's `Get-CMCloudManagementGateway` cmdlet to list CMGs visible to the
+account at that site. It shows available names and IDs, not CMG patch status.
+Run it on a primary site server or CAS with the Configuration Manager console
+installed and sufficient Configuration Manager role-based permissions.
+If the SMS Provider is on another server, access to that provider is also
+required; remote PowerShell can encounter a second-hop authentication failure.
+Running the app locally on the site server can avoid that remoting limitation.
+The check creates a temporary PowerShell site drive when necessary and removes
+it afterward; it does not change Configuration Manager configuration.
+
+A distribution point or standalone IIS server may not have a site provider
+or console. If discovery, module loading or access fails, the result says
+**CMG presence UNKNOWN**; it does not assert there is no CMG. An empty result
+only means none were returned for that site and account, which may have limited
+RBAC visibility. Check other sites and confirm in the Configuration Manager
+console.
+
+If a CMG is present, follow [Microsoft's CMG CVE remediation guidance](https://learn.microsoft.com/en-us/troubleshoot/mem/configmgr/cloud-services/cve-remediation-site-systems-cmg):
+
+1. Verify the applicable .NET and separate IIS updates for site systems and
+   the Configuration Manager version-specific CMG image-servicing prerequisites.
+2. Before starting an Azure VMSS OS upgrade, **enable CMG enhanced security**.
+   Microsoft warns the CMG fails if it is disabled. Plan a maintenance window:
+   the upgrade restarts instances, can interrupt service, and a manually
+   triggered upgrade has no automatic rollback.
+3. After the upgrade and restarts, verify **every** instance using current
+   `CloudMgr.log` `instanceView` records or the Azure CLI command in Microsoft's
+   article. For that documented serviced Windows Server 2022 image, Microsoft
+   identifies build `10.0.20348.6019`; verify later images against current
+   Microsoft guidance. Check CMG status, Connection analyzer and client access.
+
+The checker does **not** connect to Azure or inspect CMG instance builds,
+enhanced security, image-servicing prerequisites or CMG health. These remain
+unknown even if it finds a CMG; it never starts an upgrade. Site-server patch
+results are not CMG instance results.
 
 ### IIS paths and partial scans
 
@@ -372,15 +413,18 @@ Run the portable, mocked regression checks with:
 pwsh -NoProfile -File .\NemesIIS.Tests.ps1
 ```
 
-These validate collection logic using mocked update results and event records, without contacting
-or modifying servers. Real WPF rendering, Windows Update Agent scans, IIS/DISM
-access and domain remoting require Windows validation; they cannot be verified
+These validate collection logic using mocked CMG inventory, update results and event records, without contacting
+or modifying servers. Real Configuration Manager provider/module access, WPF rendering,
+Windows Update Agent scans, IIS/DISM access and domain remoting require Windows validation; they cannot be verified
 on a Linux workstation.
 
 ## Version history
 
-Each published code update increments the application version.
+Each published code update increments the application version: 1.0 through
+1.9, then 2.0 through 2.9, and so on.
 
+- **1.1 - 16 December 2026:** add site-scoped CMG inventory and Microsoft's
+  CMG remediation guidance; leave Azure instance protection status unknown.
 - **1.0 - 16 December 2026:** add IIS downloader/loader process leads,
   historical SYSTEM task-creation and registration events, and Defender
   exclusion-change events, with coverage and interpretation warnings.

@@ -3,7 +3,7 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 1.0
+Version: 1.1
 Released: 2026-12-16
 Run in elevated Windows PowerShell 5.1 with -STA.
 #>
@@ -445,6 +445,7 @@ $controls.Export.Add_Click({
                 Disclaimer = 'Read-only heuristic evidence, not a protection verdict. Missing evidence and no matches do not rule out compromise.'
                 IncidentGuidance = $script:NemesIISIncidentGuidance
                 MachineKeyGuidanceUrl = $script:NemesIISMachineKeyUrl
+                CMGGuidanceUrl = $script:NemesIISCMGGuidanceUrl
                 Results = @($state.Results | Select-Object * -ExcludeProperty EvidenceText)
             }
             ConvertTo-Json -InputObject $report -Depth 12 |
@@ -479,6 +480,8 @@ CVE-2026-142748 is a .NET Framework remote code execution vulnerability, referre
 
 Microsoft also describes a self-propagating worm and a separate IIS vulnerability, CVE-2026-105519. Its IIS update and the .NET update are separate; verify both and the required full server restart. Known worm task names and Defender exclusions are investigation leads or inventory, not proof of compromise.
 
+The CMG inventory uses Configuration Manager access on a site server. It does not check Azure instance builds, enhanced security or CMG health. If a CMG is present, follow Microsoft's CMG guidance before considering an OS upgrade.
+
 Niall's article describes unauthenticated exploitation of IIS / ASP.NET on .NET Framework through crafted HTTP request paths and reports active attacks. SCCM primary servers and distribution points hosting IIS should be assessed.
 
 Microsoft's December 8, 2026 article KB5139776 covers .NET Framework 3.5, 4.8 and 4.8.1 on Windows Server 2022. It links to KB5137287 (3.5/4.8) and KB5137284 (3.5/4.8.1). Other Windows Server versions require their applicable updates; this app does not infer protection from a date or a single KB.
@@ -490,6 +493,7 @@ No exploits, patch installation or server configuration changes are performed. R
     [void]$panel.Children.Add($text)
     foreach ($link in @(@{ Label = 'Open Microsoft update article'; Url = $microsoftUrl },
             @{ Label = 'Open Microsoft security and worm guidance'; Url = $securityBlogUrl },
+            @{ Label = 'Open Microsoft CMG remediation guidance'; Url = $script:NemesIISCMGGuidanceUrl },
             @{ Label = "Open Niall's windows-noob article"; Url = $blogUrl })) {
         $button = New-Object Windows.Controls.Button
         $button.Content = $link.Label; $button.Tag = $link.Url

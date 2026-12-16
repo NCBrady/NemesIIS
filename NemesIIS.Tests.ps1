@@ -90,6 +90,56 @@ GET /missing-query 200
     }
     Write-Output 'PASS: Named XML event fields and missing evidence'
 
+    $realCmgInventory = ${function:Get-NemesIISCMGInventory}
+    & {
+        function Get-CimInstance {
+            param($Namespace, $ClassName, $ErrorAction)
+            Assert-Equal $Namespace 'root\sms' 'CMG discovery uses the local SMS provider locator'
+            Assert-Equal $ClassName 'SMS_ProviderLocation' 'CMG discovery uses the documented provider class'
+            if ($script:cmgProviderMode -eq 'Missing') { return }
+            [pscustomobject]@{ ProviderForLocalSite = $true; SiteCode = 'ABC'; Machine = 'site.example.test' }
+        }
+        function Get-Module { param($Name) [pscustomobject]@{ Name = $Name } }
+        function Get-Location { [pscustomobject]@{ Path = $script:cmgLocation } }
+        function Get-PSDrive {
+            param($Name, $ErrorAction)
+            if ($script:cmgExistingDrive) { [pscustomobject]@{ Provider = [pscustomobject]@{ Name = 'CMSite' }; Root = 'existing.example.test' } }
+        }
+        function New-PSDrive {
+            param($Name, $PSProvider, $Root, $Scope, $ErrorAction)
+            $script:cmgCreated = $true
+            [pscustomobject]@{ Provider = [pscustomobject]@{ Name = $PSProvider }; Root = $Root }
+        }
+        function Set-Location { param($LiteralPath, $ErrorAction) $script:cmgLocation = $LiteralPath }
+        function Remove-PSDrive { param($Name, $Scope, $ErrorAction) $script:cmgRemoved = $true }
+        function Get-CMCloudManagementGateway {
+            param($ErrorAction)
+            Assert-Equal $script:cmgLocation 'ABC:' 'CMG cmdlet runs from the selected site drive'
+            if ($script:cmgQueryMode -eq 'Denied') { throw 'Mock Configuration Manager access denied' }
+            if ($script:cmgQueryMode -eq 'Empty') { return }
+            [pscustomobject]@{ Name = 'cmg-one'; Fqdn = 'cmg.example.test'; ServiceCName = 'cmg.example.test'; AzureServiceID = 5 }
+            [pscustomobject]@{ Name = 'cmg-two'; AzureServiceID = 6 }
+        }
+        $script:cmgProviderMode = ''; $script:cmgQueryMode = ''; $script:cmgExistingDrive = $false
+        $script:cmgLocation = '/original'; $script:cmgCreated = $false; $script:cmgRemoved = $false
+        $cmg = & $realCmgInventory
+        Assert-Equal $cmg.Gateways.Count 2 'CMG inventory preserves multiple gateways'
+        Assert-Equal $cmg.Gateways[0].Fqdn 'cmg.example.test' 'CMG identity is collected'
+        Assert-Equal $cmg.Gateways[1].AzureServiceID '6' 'CMG identifiers are scalar report values'
+        Assert-True ($script:cmgCreated -and $script:cmgRemoved -and $script:cmgLocation -eq '/original') 'Temporary site drive and location are restored'
+        $script:cmgExistingDrive = $true; $script:cmgRemoved = $false; $script:cmgQueryMode = 'Empty'
+        $cmg = & $realCmgInventory
+        Assert-True ($cmg.Gateways.Count -eq 0 -and $cmg.Provider -eq 'existing.example.test' -and -not $script:cmgRemoved) 'An existing site drive is reused and never removed'
+        $script:cmgExistingDrive = $false; $script:cmgQueryMode = 'Denied'; $script:cmgRemoved = $false
+        $errorMessage = ''
+        try { [void](& $realCmgInventory) } catch { $errorMessage = $_.Exception.Message }
+        Assert-True ($errorMessage -match 'access denied' -and $script:cmgRemoved -and $script:cmgLocation -eq '/original') 'Query failure is propagated and the temporary drive is removed'
+        $script:cmgProviderMode = 'Missing'; $errorMessage = ''
+        try { [void](& $realCmgInventory) } catch { $errorMessage = $_.Exception.Message }
+        Assert-True ($errorMessage -match 'site provider location') 'Missing local provider is not interpreted as no CMG'
+    }
+    Write-Output 'PASS: Documented CMG query, site-drive lifecycle and access failure'
+
     $realUpdateScan = ${function:Get-NemesIISWindowsUpdateScan}
     & {
         $update = [pscustomobject]@{
@@ -179,6 +229,20 @@ GET /missing-query 200
         param([switch]$Online)
         [pscustomobject]@{ PackageName = 'NetFx-test'; PackageState = 'Installed' }
     }
+    function Get-NemesIISCMGInventory {
+        if ($script:cmgMode -eq 'Denied') { throw 'Mock provider access denied' }
+        $gateways = @()
+        if ($script:cmgMode -eq 'Found') {
+            $gateways = @(
+                [pscustomobject]@{ SiteCode = 'ABC'; Provider = 'site.example.test'; Name = 'cmg-one'; Fqdn = 'cmg.example.test'; ServiceCName = ''; AzureServiceID = '5' },
+                [pscustomobject]@{ SiteCode = 'ABC'; Provider = 'site.example.test'; Name = 'cmg-two'; Fqdn = ''; ServiceCName = ''; AzureServiceID = '6' }
+            )
+        }
+        if ($script:cmgMode -eq 'NoIdentity') {
+            $gateways = @([pscustomobject]@{ SiteCode = 'ABC'; Provider = 'site.example.test'; Name = ''; Fqdn = ''; ServiceCName = ''; AzureServiceID = '' })
+        }
+        [pscustomobject]@{ SiteCode = 'ABC'; Provider = 'site.example.test'; Gateways = $gateways }
+    }
     function Import-Module { param($Name, $ErrorAction) }
     function Get-Website { [pscustomobject]@{ Name = 'SCCM'; State = 'Started'; PhysicalPath = $temp } }
     function Get-WebVirtualDirectory { [pscustomobject]@{ Site = 'SCCM'; Application = '/'; Path = '/dp'; PhysicalPath = $temp } }
@@ -228,7 +292,7 @@ GET /missing-query 200
     }
     $script:eventFailure = ''; $script:hotfixMode = ''; $script:scanMode = ''; $script:scanCalls = 0
     $script:historicalEvents = @(); $script:eventQueries = @(); $script:failedEventId = 0; $script:historicalEmptyMode = $false
-    $script:taskMode = ''; $script:defenderMode = ''
+    $script:taskMode = ''; $script:defenderMode = ''; $script:cmgMode = ''
     $script:bootMode = ''; $script:osBuild = '20348'; $script:productType = 3
     $script:lastBoot = [datetime]'2026-12-13T08:00:00'; $script:cimCalls = 0
     $webFile = Join-Path $temp 'test.aspx'
@@ -241,7 +305,7 @@ GET /missing-query 200
         EventSince = [datetime]'2026-11-01'; FollowUpSince = [datetime]'2026-12-09'
     }
     $results = @(Invoke-NemesIISChecks $options)
-    Assert-Equal $results.Count 25 'All checks, including historical event hunts, are represented'
+    Assert-Equal $results.Count 26 'All checks, including CMG inventory, are represented'
     Assert-Equal $script:scanCalls 1 'Both update assessments share one Windows Update scan'
     Assert-Equal @($results | Where-Object Status -eq 'Error').Count 0 'All checks execute with mocked server APIs'
     $updates = $results | Where-Object CheckId -eq 'Updates'
@@ -258,7 +322,24 @@ GET /missing-query 200
     Assert-Equal ($results | Where-Object CheckId -eq 'PatchAssessment').Status 'Warning' 'Empty update scan never claims protection'
     $shapeCheck = $results | Where-Object CheckId -eq 'IISRequestShapes'
     Assert-True ($shapeCheck.Status -eq 'Warning' -and $shapeCheck.Total -eq 3) 'Request-shape check retains matches and warns about incomplete URI fields'
-    Write-Output 'PASS: All 25 checks, shared update scan, date windows and incomplete evidence'
+    Write-Output 'PASS: All 26 checks, shared update scan, date windows and incomplete evidence'
+
+    $cmgOptions = $options.Clone(); $cmgOptions.CheckIds = @('CMGInventory')
+    $script:cmgMode = 'Found'
+    $cmgResult = @(Invoke-NemesIISChecks $cmgOptions)[0]
+    Assert-True ($cmgResult.Total -eq 2 -and $cmgResult.Details.Count -eq 1 -and $cmgResult.Truncated) 'All CMG records are counted when evidence is limited'
+    Assert-True ($cmgResult.Status -eq 'Review' -and $cmgResult.Summary -match 'UNKNOWN' -and $cmgResult.Summary.Contains($script:NemesIISCMGGuidanceUrl)) 'Found CMGs direct users to guidance without claiming Azure patch status'
+    $cmgJson = ConvertTo-NemesIISViewResult -Result $cmgResult -Target 'localhost' | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+    Assert-Equal $cmgJson.Details[0].Name 'cmg-one' 'CMG identity survives report serialization'
+    $script:cmgMode = 'NoIdentity'
+    Assert-Equal @(Invoke-NemesIISChecks $cmgOptions)[0].Status 'Warning' 'Unreadable CMG identity is a warning'
+    $script:cmgMode = 'Denied'
+    $cmgResult = @(Invoke-NemesIISChecks $cmgOptions)[0]
+    Assert-True ($cmgResult.Status -eq 'Warning' -and $cmgResult.Summary -match 'UNKNOWN.*access denied') 'Provider failure is not reported as absence'
+    $script:cmgMode = ''
+    $cmgResult = @(Invoke-NemesIISChecks $cmgOptions)[0]
+    Assert-True ($cmgResult.Status -eq 'Warning' -and $cmgResult.Summary -match 'No CMG.*RBAC') 'No visible CMGs does not establish hierarchy-wide absence'
+    Write-Output 'PASS: CMG results, scope, errors, truncation and JSON evidence'
 
     $savedEvents = $script:events
     $script:events = @(
@@ -625,6 +706,7 @@ GET /missing-query 200
     $aboutSource = $aboutNode.Extent.Text
     Assert-Equal ([regex]::Matches($aboutSource, 'Niall Brady')).Count 1 'About uses the full name only on the Author line'
     Assert-True ($aboutSource.Contains("Niall's article describes")) 'About uses casual article attribution'
+    Assert-True ($aboutSource.Contains('$script:NemesIISCMGGuidanceUrl')) 'About links directly to the Microsoft CMG guidance'
     $workerAssignment = $ast.Find({
         param($node)
         $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$workerScript'
@@ -708,6 +790,7 @@ GET /missing-query 200
         Assert-Equal $roundTrip.Results[0].Details.Count 1 'JSON report preserves evidence'
         Assert-Equal $roundTrip.IncidentGuidance $script:NemesIISIncidentGuidance 'Actual JSON report includes incident guidance'
         Assert-Equal $roundTrip.MachineKeyGuidanceUrl $script:NemesIISMachineKeyUrl 'Actual JSON report includes the Microsoft instructions'
+        Assert-Equal $roundTrip.CMGGuidanceUrl $script:NemesIISCMGGuidanceUrl 'Actual JSON report includes Microsoft CMG guidance'
         Assert-True $roundTrip.Results[0].InvestigationLead 'JSON report identifies investigation leads'
         Assert-True ($null -eq $roundTrip.Results[0].PSObject.Properties['EvidenceText']) 'JSON export omits the preview only'
     }
