@@ -1,7 +1,7 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 0.10
+- **Version:** 1.0
 - **Release date:** 16 December 2026
 
 A read-only Windows PowerShell UI based on
@@ -92,7 +92,8 @@ Follow your organization's script signing/execution policy; the application
 does not bypass it. PowerShell 7 and non-Windows GUI hosts are not supported.
 Targets need IIS administration tools (`WebAdministration`), DISM PowerShell
 (`Get-WindowsPackage`), ScheduledTasks and Defender cmdlets, and permissions to
-read IIS files, scheduled tasks, Defender settings and the Security log.
+read IIS files, scheduled tasks, Defender settings, the Security log, the
+Task Scheduler Operational log and the Windows Defender Operational log.
 Unavailable modules, access failures and unavailable paths are reported; a
 server using a different antivirus may not provide Defender preferences.
 
@@ -109,7 +110,7 @@ server using a different antivirus may not provide Defender preferences.
    in separate runs. Standalone IIS servers can ignore the SCCM/WSUS-specific
    paths when they do not apply.
 3. Confirm the target-server IIS log root and dates. Defaults match the snippets:
-   updates since 8 December 2026, modified web files/process events since
+   updates since 8 December 2026, modified web files and Security/operational events since
    1 November 2026, and IIS follow-up process events since 9 December 2026.
    Log checks scan **all** `.log` files under the chosen root, without a date
    filter. If sites log elsewhere, run again with each custom log root.
@@ -118,7 +119,7 @@ server using a different antivirus may not provide Defender preferences.
    and virtual-directory roots, `C:\inetpub` when present, the original WSUS
    defaults when present, and your additional roots. Absent default WSUS paths
    are reported and are often normal on distribution points.
-5. Run all 22 checks (selected initially), or a subset. Collection runs in a
+5. Run all 25 checks (selected initially), or a subset. Collection runs in a
    background PowerShell runspace; select rows to inspect prepared evidence. Cancel
    retains completed results and labels the report as partial. A new run
    replaces the previous results.
@@ -141,8 +142,8 @@ limit; full matching counts are unchanged.
 ## Checks and interpretation
 
 All snippet operations are represented, plus separate .NET and IIS CVE update
-assessments, IIS request-shape leads, known worm-task names and a Defender
-exclusions inventory:
+assessments, IIS request-shape leads, known worm-task names, a Defender
+exclusions inventory and historical process, task-creation and Defender-change hunts:
 three update/package inventories;
 log inventory and suspicious strings; raw 500/401/403 matches; W3C status
 counts, 500 details and grouped requests; modified web files; websites and
@@ -218,8 +219,40 @@ process and extension exclusions; many are legitimate and the tool cannot
 determine approval or active antivirus mode. Review exclusions with security
 staff, including ASP.NET temporary compilation paths. Neither check removes
 or changes anything. The tool does not perform Microsoft's complete EDR,
-network, payload-hash or historical persistence hunts; use the linked
+network, payload-hash or other comprehensive persistence hunts; use the linked
 Microsoft guidance and your security tooling for those.
+
+### Historical event hunts
+
+The **Security / operational events since** date applies to all of these
+checks. They search retained records, not necessarily every event that occurred:
+
+- Security **4688**: direct `w3wp.exe` children running PowerShell, `pwsh` or
+  `certutil`, and direct `cmd.exe` children whose visible command mentions
+  those tools. Download-related text and the loader names `iis.exe`,
+  `iisadmin.exe`, `dll.exe` and `dllhost.exe` are separate text indicators.
+  Their presence does not establish a download or execution. Multi-hop
+  process chains, encoded commands and missing parent or command-line fields
+  can conceal activity.
+- Security **4698**: task-creation events whose task-definition XML names
+  SYSTEM as the run-as account, plus incomplete records for review. The event
+  subject is the creator, not the run-as account. TaskScheduler Operational
+  **106** registrations are also shown as context, but their `UserContext` is
+  the registering account; their run-as account is **unknown**. A 4698 and a
+  106 may describe the same task, so totals count event records, not distinct
+  tasks. Routine registrations are common.
+- Windows Defender Operational **5007**: configuration changes with
+  exclusion-related old or new values, and incomplete records for review.
+  Both values are retained; an entry may reflect an addition, a removal or
+  another change. Exclusions and configuration changes can be legitimate.
+
+Security 4688 and 4698 require the corresponding audit policies; 4688 command
+lines require their additional policy. Operational channels must be enabled
+and readable. Events may have expired, been cleared or never been recorded,
+and third-party security products may not create Defender events. Empty or
+unavailable sources and malformed records are reported as coverage warnings.
+No matching events are **not proof** of protection or absence of compromise.
+These checks do not change audit policy or enable logs.
 
 ### CVE security update assessment
 
@@ -339,7 +372,7 @@ Run the portable, mocked regression checks with:
 pwsh -NoProfile -File .\NemesIIS.Tests.ps1
 ```
 
-These validate collection logic using mocked update results, without contacting
+These validate collection logic using mocked update results and event records, without contacting
 or modifying servers. Real WPF rendering, Windows Update Agent scans, IIS/DISM
 access and domain remoting require Windows validation; they cannot be verified
 on a Linux workstation.
@@ -348,6 +381,9 @@ on a Linux workstation.
 
 Each published code update increments the application version.
 
+- **1.0 - 16 December 2026:** add IIS downloader/loader process leads,
+  historical SYSTEM task-creation and registration events, and Defender
+  exclusion-change events, with coverage and interpretation warnings.
 - **0.10 - 16 December 2026:** preserve partial web scans and find bounded
   alternate SCCM roots; add separate IIS update, request-shape, known worm-task
   and Defender exclusion checks.

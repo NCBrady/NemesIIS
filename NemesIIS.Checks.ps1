@@ -1,11 +1,11 @@
 # NemesIIS verification checks
 # Author: Niall Brady
-# Version: 0.10
+# Version: 1.0
 # Released: 2026-12-16
 
 Set-StrictMode -Version 2.0
 
-$script:NemesIISVersion = '0.10'
+$script:NemesIISVersion = '1.0'
 $script:NemesIISIncidentGuidance = 'If you suspect a breach, coordinate containment with your incident response team and check whether ASP.NET machine keys or other secrets may have been exposed. Patching does not remove existing malware or persistence, or make previously stolen keys safe. Work with application owners to replace affected keys and secrets, considering application dependencies. Key changes can invalidate authentication cookies or disrupt applications; web-farm nodes may need coordinated keys. Microsoft instructions are general guidance, not Configuration Manager-specific recovery steps; confirm the supported approach before making changes.'
 $script:NemesIISMachineKeyUrl = 'https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/#step-3-if-compromised-replace-exposed-machine-keys'
 
@@ -28,10 +28,13 @@ $script:NemesIISCheckNames = [ordered]@{
     AdditionalFiles = 'Recently modified WSUS / additional web files'
     RecentProcesses = 'Last 10 process creation events'
     IISProcesses = 'Processes spawned by IIS'
+    LoaderProcesses = 'IIS downloader and loader process leads'
     Retention = 'Oldest retained process creation event'
     PostPatchProcesses = 'Processes spawned by IIS since follow-up date'
     WormTasks = 'Known worm scheduled task names'
+    TaskCreationEvents = 'Scheduled task creation events (4698 / 106)'
     DefenderExclusions = 'Microsoft Defender exclusions inventory'
+    DefenderExclusionEvents = 'Defender exclusion change events (5007)'
 }
 
 function Get-NemesIISWindowsUpdateScan {
@@ -336,7 +339,7 @@ function ConvertTo-NemesIISViewResult {
             [pscustomobject]$record
         })
         $investigationLead = $Result.CheckId -in @('Indicators', 'WebFiles', 'AdditionalFiles',
-            'IISProcesses', 'PostPatchProcesses', 'WormTasks') -and $Result.Total -gt 0 -and $Result.Status -ne 'Error'
+            'IISProcesses', 'LoaderProcesses', 'PostPatchProcesses', 'WormTasks') -and $Result.Total -gt 0 -and $Result.Status -ne 'Error'
         $preview = "$Target | $($Result.Check) | $($Result.Status)`r`n$($Result.Summary)`r`n" +
             "Total: $($Result.Total) | Evidence truncated: $($Result.Truncated)`r`n`r`n"
         if ($investigationLead) {
@@ -479,17 +482,28 @@ function Read-NemesIISLogs {
     }
 }
 
-function ConvertFrom-NemesIISEvent {
-    param([object]$Event)
+function Get-NemesIISEventFields {
+    param([object]$Event, [string]$Kind)
     [xml]$xml = $Event.ToXml()
     $data = @{}
     $nodes = $xml.SelectNodes("/*[local-name()='Event']/*[local-name()='EventData']/*[local-name()='Data']")
-    if ($nodes.Count -eq 0) { throw 'A process event contains no EventData Data fields.' }
+    if ($nodes.Count -eq 0) {
+        $nodes = $xml.SelectNodes("/*[local-name()='Event']/*[local-name()='UserData']/*/*")
+        foreach ($item in $nodes) { $data[$item.LocalName] = $item.InnerText }
+        if ($nodes.Count -eq 0) { throw "A $Kind event contains no named data fields." }
+        return $data
+    }
     foreach ($item in $nodes) {
         $name = $item.GetAttribute('Name')
-        if (-not $name) { throw 'A process event contains a Data element without a Name attribute.' }
+        if (-not $name) { throw "A $Kind event contains a Data element without a Name attribute." }
         $data[$name] = $item.InnerText
     }
+    $data
+}
+
+function ConvertFrom-NemesIISEvent {
+    param([object]$Event)
+    $data = Get-NemesIISEventFields -Event $Event -Kind 'process'
     $parent = $data['ParentProcessName']
     if (-not $parent) { $parent = $data['CreatorProcessName'] }
     [pscustomobject]@{
@@ -499,6 +513,42 @@ function ConvertFrom-NemesIISEvent {
         NewProcess = $data['NewProcessName']
         CommandLine = $data['CommandLine']
     }
+}
+
+function Get-NemesIISWindowsEvents {
+    param([string]$LogName, [int]$Id, [datetime]$StartTime)
+    try { Get-WinEvent -FilterHashtable @{ LogName = $LogName; Id = $Id; StartTime = $StartTime } -ErrorAction Stop }
+    catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { return }
+        throw
+    }
+}
+
+function Get-NemesIISTaskDefinition {
+    param([string]$Content)
+    if ([string]::IsNullOrWhiteSpace($Content)) { throw 'Task definition is missing.' }
+    $settings = New-Object System.Xml.XmlReaderSettings
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $reader = [System.Xml.XmlReader]::Create((New-Object System.IO.StringReader($Content)), $settings)
+    try {
+        $task = New-Object System.Xml.XmlDocument
+        $task.XmlResolver = $null
+        $task.Load($reader)
+        if ($task.DocumentElement.LocalName -ne 'Task') { throw 'Task definition has no Task root.' }
+        $principals = @($task.SelectNodes("/*[local-name()='Task']/*[local-name()='Principals']/*[local-name()='Principal']/*[local-name()='UserId' or local-name()='GroupId']") |
+            ForEach-Object { $_.InnerText.Trim() } | Where-Object { $_ })
+        $actions = @($task.SelectNodes("/*[local-name()='Task']/*[local-name()='Actions']/*[local-name()='Exec']") | ForEach-Object {
+            $command = $_.SelectSingleNode("*[local-name()='Command']")
+            $arguments = $_.SelectSingleNode("*[local-name()='Arguments']")
+            $text = ''
+            if ($null -ne $command) { $text = $command.InnerText }
+            if ($null -ne $arguments) { $text += ' ' + $arguments.InnerText }
+            $text.Trim()
+        })
+        [pscustomobject]@{ Principals = $principals; Actions = ($actions -join ' | ') }
+    }
+    finally { $reader.Dispose() }
 }
 
 function Get-NemesIISProcessEvents {
@@ -652,7 +702,8 @@ function Invoke-NemesIISChecks {
             $iis = New-Object 'System.Collections.Generic.List[object]'
             $post = New-Object 'System.Collections.Generic.List[object]'
             $recent = New-Object 'System.Collections.Generic.List[object]'
-            $count = 0; $iisCount = 0; $postCount = 0; $missingParent = 0; $missingCommand = 0
+            $loaders = New-Object 'System.Collections.Generic.List[object]'
+            $count = 0; $iisCount = 0; $postCount = 0; $loaderCount = 0; $missingParent = 0; $missingCommand = 0
             Get-NemesIISProcessEvents -StartTime $Options.EventSince | ForEach-Object {
                 $count++
                 Add-NemesIISEvidence $recent ($_ | Select-Object TimeCreated, Id, Message) 10
@@ -662,6 +713,18 @@ function Invoke-NemesIISChecks {
                     $iisCount++
                     if (-not $row.CommandLine) { $missingCommand++ }
                     Add-NemesIISEvidence $iis $row $limit
+                    $directDownloader = $row.NewProcess -match '(?i)(^|[\\/])(powershell|pwsh|certutil)\.exe$'
+                    $shellDownloader = $row.NewProcess -match '(?i)(^|[\\/])cmd\.exe$' -and
+                        $row.CommandLine -match '(?i)\b(powershell|pwsh|certutil)(\.exe)?\b'
+                    if ($directDownloader -or $shellDownloader) {
+                        $loaderCount++
+                        Add-NemesIISEvidence $loaders ([pscustomobject]@{
+                            TimeCreated = $row.TimeCreated; Id = $row.Id; ParentProcess = $row.ParentProcess
+                            NewProcess = $row.NewProcess; CommandLine = $row.CommandLine
+                            DownloadHint = [bool]($row.CommandLine -match '(?i)https?://|downloadstring|downloadfile|invoke-webrequest|invoke-restmethod|\b(iwr|irm|curl|wget)\b|webclient|start-bitstransfer|-urlcache')
+                            LoaderNameHint = [bool]($row.CommandLine -match '(?i)\b(iis|iisadmin|dll|dllhost)\.exe\b')
+                        }) $limit
+                    }
                     if ($row.TimeCreated -ge $Options.FollowUpSince) {
                         $postCount++
                         Add-NemesIISEvidence $post $row $limit
@@ -672,6 +735,7 @@ function Invoke-NemesIISChecks {
                 Recent = $recent.ToArray(); Count = $count
                 IIS = $iis.ToArray(); IISCount = $iisCount
                 Post = $post.ToArray(); PostCount = $postCount
+                Loaders = $loaders.ToArray(); LoaderCount = $loaderCount
                 MissingParent = $missingParent; MissingCommand = $missingCommand
             }
         }
@@ -790,6 +854,12 @@ function Invoke-NemesIISChecks {
         if ($p.Count -eq 0 -or $p.MissingParent -gt 0 -or $p.MissingCommand -gt 0) { $state = 'Warning' }
         New-Outcome $p.IIS "IIS child processes require investigation. Missing parent fields=$($p.MissingParent); missing IIS command lines=$($p.MissingCommand). No matches do not rule out compromise." $state $p.IISCount
     }
+    Invoke-Check LoaderProcesses {
+        $p = Get-ProcessAnalysis
+        $state = 'Completed'; if ($p.LoaderCount -gt 0) { $state = 'Review' }
+        if ($p.Count -eq 0 -or $p.MissingParent -gt 0 -or $p.MissingCommand -gt 0) { $state = 'Warning' }
+        New-Outcome $p.Loaders "Direct w3wp.exe children using PowerShell/certutil, including visible cmd.exe wrappers. DownloadHint and LoaderNameHint are text matches, not proof of download or execution. Missing parent fields=$($p.MissingParent); missing IIS command lines=$($p.MissingCommand). Multi-hop and encoded commands may be missed; no matches do not rule out compromise." $state $p.LoaderCount
+    }
     Invoke-Check Retention {
         $rows = @(Get-NemesIISProcessEvents -Oldest -MaxEvents 1 | Select-Object TimeCreated, Id)
         $state = 'Completed'
@@ -827,6 +897,65 @@ function Invoke-NemesIISChecks {
         $state = 'Completed'; if ($rows.Count -gt 0) { $state = 'Review' }
         New-Outcome $rows 'Microsoft observed these task names in worm activity. Names alone do not prove compromise; no match does not rule it out.' $state
     }
+    Invoke-Check TaskCreationEvents {
+        $rows = New-Object 'System.Collections.Generic.List[object]'
+        $issues = New-Object 'System.Collections.Generic.List[string]'
+        $total = 0; $securityCount = 0; $operationalCount = 0; $unknown = 0
+        foreach ($source in @(
+            @{ Log = 'Security'; Id = 4698 },
+            @{ Log = 'Microsoft-Windows-TaskScheduler/Operational'; Id = 106 }
+        )) {
+            try {
+                Get-NemesIISWindowsEvents -LogName $source.Log -Id $source.Id -StartTime $Options.EventSince | ForEach-Object {
+                    if ($source.Id -eq 4698) { $securityCount++ } else { $operationalCount++ }
+                    $taskName = ''; $runAs = ''; $actor = ''; $actions = ''; $note = ''
+                    $include = $true
+                    try {
+                        $fields = Get-NemesIISEventFields -Event $_ -Kind 'scheduled task'
+                        $taskName = [string]$fields['TaskName']
+                        if (-not $taskName) { throw 'TaskName is missing.' }
+                        if ($source.Id -eq 4698) {
+                            $actor = ([string]$fields['SubjectDomainName'] + '\' + [string]$fields['SubjectUserName']).Trim('\')
+                            $definition = Get-NemesIISTaskDefinition -Content ([string]$fields['TaskContent'])
+                            $principals = @($definition.Principals)
+                            $actions = $definition.Actions
+                            if ($principals.Count -eq 0) { throw 'Task run-as principal is missing.' }
+                            $runAs = $principals -join '; '
+                            $include = @($principals | Where-Object { $_ -match '^(?i:S-1-5-18|SYSTEM|LocalSystem|NT AUTHORITY\\SYSTEM)$' }).Count -gt 0
+                            if ($include) {
+                                $note = 'Task definition names SYSTEM; review the action and context.'
+                                if (-not $fields['SubjectUserName']) { $unknown++; $note += ' Creator account is missing.' }
+                            }
+                        }
+                        else {
+                            $actor = [string]$fields['UserContext']
+                            $runAs = 'UNKNOWN'
+                            $note = 'Event 106 records the registering account, not the task run-as account.'
+                            if (-not $actor) { $unknown++; $note += ' Registering account is missing.' }
+                        }
+                    }
+                    catch {
+                        $unknown++
+                        $runAs = 'UNKNOWN'
+                        $note = "Incomplete event evidence: $($_.Exception.Message)"
+                    }
+                    if ($include) {
+                        $total++
+                        Add-NemesIISEvidence $rows ([pscustomobject]@{
+                            TimeCreated = $_.TimeCreated; EventId = [int]$source.Id; TaskName = $taskName
+                            RunAs = $runAs; RegisteredBy = $actor; Actions = $actions; Note = $note
+                        }) $limit
+                    }
+                }
+            }
+            catch { $issues.Add("$($source.Log) event $($source.Id): $($_.Exception.Message)") }
+        }
+        $state = 'Completed'; if ($total -gt 0) { $state = 'Review' }
+        if ($issues.Count -gt 0 -or $unknown -gt 0 -or $securityCount -eq 0 -or $operationalCount -eq 0) { $state = 'Warning' }
+        $summary = "Security 4698 events read=$securityCount; TaskScheduler 106 events read=$operationalCount; incomplete records=$unknown. 4698 reports SYSTEM task definitions; all 106 registrations are shown because 106 does not identify the run-as account. Counts are events, not unique tasks. Legitimate tasks are common. Auditing, enabled logs and retention limit coverage; no matches do not rule out compromise."
+        if ($issues.Count -gt 0) { $summary += ' Collection errors: ' + ($issues -join ' | ') }
+        New-Outcome $rows.ToArray() $summary $state $total
+    }
     Invoke-Check DefenderExclusions {
         $preference = Get-MpPreference -ErrorAction Stop
         if ($null -eq $preference) { throw 'Microsoft Defender preferences are unavailable.' }
@@ -838,5 +967,62 @@ function Invoke-NemesIISChecks {
         })
         $state = 'Completed'; if ($rows.Count -gt 0) { $state = 'Review' }
         New-Outcome $rows 'Review exclusions with your security team, including ASP.NET temporary compilation paths. Many exclusions are legitimate; this does not determine approval, Defender active mode or compromise.' $state
+    }
+    Invoke-Check DefenderExclusionEvents {
+        $rows = New-Object 'System.Collections.Generic.List[object]'
+        $issues = New-Object 'System.Collections.Generic.List[string]'
+        $total = 0; $seen = 0; $incomplete = 0
+        try {
+            Get-NemesIISWindowsEvents -LogName 'Microsoft-Windows-Windows Defender/Operational' -Id 5007 `
+                -StartTime $Options.EventSince | ForEach-Object {
+                $seen++
+                $old = ''; $new = ''; $note = ''
+                $include = $false
+                try {
+                    $fields = Get-NemesIISEventFields -Event $_ -Kind 'Defender configuration'
+                    if (-not $fields.ContainsKey('Old Value') -or -not $fields.ContainsKey('New Value')) {
+                        $incomplete++
+                        $note = 'Old or new value field is missing; inspect the original event.'
+                        $include = $true
+                    }
+                    $old = [string]$fields['Old Value']; $new = [string]$fields['New Value']
+                    $newExclusion = $new -match '(?i)(^|\\)exclusions(\\|$)'
+                    $oldExclusion = $old -match '(?i)(^|\\)exclusions(\\|$)'
+                    if ($newExclusion -and $oldExclusion -and $new -match '(?i)^Default\\' -and $old -match '(?i)^HKLM\\') {
+                        $include = $true
+                        if (-not $note) { $note = 'Default new value after HKLM old value: possible removal or change, not confirmed addition.' }
+                    }
+                    elseif ($newExclusion -and $oldExclusion -and -not ($new -match '(?i)^HKLM\\' -and $old -match '(?i)^Default\\')) {
+                        $include = $true
+                        if (-not $note) { $note = 'Exclusion in both values: possible change; addition or removal is uncertain.' }
+                    }
+                    elseif ($newExclusion) {
+                        $include = $true
+                        if (-not $note) { $note = 'Exclusion in new value: possible addition or change; verify against the old value and policy.' }
+                    }
+                    elseif ($oldExclusion) {
+                        $include = $true
+                        if (-not $note) { $note = 'Exclusion in old value: possible removal or change, not confirmed addition.' }
+                    }
+                }
+                catch {
+                    $incomplete++
+                    $include = $true
+                    $note = "Incomplete event evidence: $($_.Exception.Message)"
+                }
+                if ($include) {
+                    $total++
+                    Add-NemesIISEvidence $rows ([pscustomobject]@{
+                        TimeCreated = $_.TimeCreated; EventId = 5007; OldValue = $old; NewValue = $new; Note = $note
+                    }) $limit
+                }
+            }
+        }
+        catch { $issues.Add("Defender Operational event 5007: $($_.Exception.Message)") }
+        $state = 'Completed'; if ($total -gt 0) { $state = 'Review' }
+        if ($issues.Count -gt 0 -or $incomplete -gt 0 -or $seen -eq 0) { $state = 'Warning' }
+        $summary = "Defender 5007 events read=$seen; incomplete records=$incomplete. Exclusion changes can be legitimate; old/new values must be reviewed to determine whether an exclusion was added. Disabled logs, retention and other security products limit coverage; no matches do not rule out compromise."
+        if ($issues.Count -gt 0) { $summary += ' Collection errors: ' + ($issues -join ' | ') }
+        New-Outcome $rows.ToArray() $summary $state $total
     }
 }

@@ -3,7 +3,7 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 0.10
+Version: 1.0
 Released: 2026-12-16
 Run in elevated Windows PowerShell 5.1 with -STA.
 #>
@@ -77,7 +77,7 @@ $securityBlogUrl = 'https://www.microsoft.com/en-us/security/blog/2026/12/11/cri
         <UniformGrid Grid.Row="0" Columns="2">
           <StackPanel Margin="0,0,8,6"><TextBlock Text="Updates installed since"/><DatePicker x:Name="PatchSince" Margin="0,4,0,0"/></StackPanel>
           <StackPanel Margin="0,0,0,6"><TextBlock Text="Modified web files since"/><DatePicker x:Name="FileSince" Margin="0,4,0,0"/></StackPanel>
-          <StackPanel Margin="0,0,8,6"><TextBlock Text="Process events since"/><DatePicker x:Name="EventSince" Margin="0,4,0,0"/></StackPanel>
+          <StackPanel Margin="0,0,8,6"><TextBlock Text="Security / operational events since"/><DatePicker x:Name="EventSince" Margin="0,4,0,0"/></StackPanel>
           <StackPanel Margin="0,0,0,6"><TextBlock Text="IIS follow-up processes since"/><DatePicker x:Name="FollowUpSince" Margin="0,4,0,0"/></StackPanel>
         </UniformGrid>
         <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,6">
