@@ -1,11 +1,11 @@
 # NemesIIS verification checks
 # Author: Niall Brady
-# Version: 1.3
-# Released: 2026-12-16
+# Version: 1.4
+# Released: 2026-12-17
 
 Set-StrictMode -Version 2.0
 
-$script:NemesIISVersion = '1.3'
+$script:NemesIISVersion = '1.4'
 $script:NemesIISIncidentGuidance = 'If you suspect a breach, coordinate containment with your incident response team and check whether ASP.NET machine keys or other secrets may have been exposed. Patching does not remove existing malware or persistence, or make previously stolen keys safe. Work with application owners to replace affected keys and secrets, considering application dependencies. Key changes can invalidate authentication cookies or disrupt applications; web-farm nodes may need coordinated keys. Microsoft instructions are general guidance, not Configuration Manager-specific recovery steps; confirm the supported approach before making changes.'
 $script:NemesIISMachineKeyUrl = 'https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/#step-3-if-compromised-replace-exposed-machine-keys'
 $script:NemesIISCMGGuidanceUrl = 'https://learn.microsoft.com/en-us/troubleshoot/mem/configmgr/cloud-services/cve-remediation-site-systems-cmg'
@@ -20,6 +20,7 @@ $script:NemesIISCheckNames = [ordered]@{
     RecentUpdates = 'Last 15 installed updates'
     LogInventory = 'IIS log inventory'
     Indicators = 'Suspicious strings in IIS logs'
+    NemesIISRequestShapes = 'NemesIIS filename-breakout leads'
     IISRequestShapes = 'IIS CVE request-shape leads'
     ResponseLines = 'HTTP 500 / 401 / 403 log lines'
     StatusSummary = 'W3C HTTP status summary'
@@ -392,7 +393,7 @@ function ConvertTo-NemesIISViewResult {
             }
             [pscustomobject]$record
         })
-        $investigationLead = $Result.CheckId -in @('Indicators', 'WebFiles', 'AspNetArtifacts', 'AdditionalFiles',
+        $investigationLead = $Result.CheckId -in @('Indicators', 'NemesIISRequestShapes', 'WebFiles', 'AspNetArtifacts', 'AdditionalFiles',
             'IISProcesses', 'LoaderProcesses', 'PostPatchProcesses', 'WormTasks') -and $Result.Total -gt 0 -and $Result.Status -ne 'Error'
         $preview = "$Target | $($Result.Check) | $($Result.Status)`r`n$($Result.Summary)`r`n" +
             "Total: $($Result.Total) | Evidence truncated: $($Result.Truncated)`r`n`r`n"
@@ -550,12 +551,15 @@ function Read-NemesIISLogs {
     param([object[]]$Files, [int]$Limit = 500)
 
     $indicators = New-Object 'System.Collections.Generic.List[object]'
+    $nemesIISRequests = New-Object 'System.Collections.Generic.List[object]'
     $requestShapes = New-Object 'System.Collections.Generic.List[object]'
     $responses = New-Object 'System.Collections.Generic.List[object]'
     $errors500 = New-Object 'System.Collections.Generic.List[object]'
     $statusCounts = @{}
     $groups500 = @{}
     $indicatorCount = 0
+    $nemesIISRequestCount = 0
+    $nemesIISRequestSkipped = 0
     $requestShapeCount = 0
     $requestShapeMissingFields = 0
     $requestShapeRows = 0
@@ -587,7 +591,7 @@ function Read-NemesIISLogs {
                     $unparsed++
                 }
                 else {
-                    $values = $line.Trim() -split '\s+'
+                    $values = $line.Trim() -split '[ \t]+'
                     if ($values.Count -ne $fields.Count) {
                         $malformed++
                     }
@@ -599,6 +603,17 @@ function Read-NemesIISLogs {
                             $requestShapeMissingFields++
                         }
                         $uri = [string]$record['cs-uri-stem'] + '?' + [string]$record['cs-uri-query']
+                        if ($uri.Length -gt 32768) {
+                            $nemesIISRequestSkipped++
+                        }
+                        else {
+                            $decodedUri = [uri]::UnescapeDataString($uri)
+                            $decodedUri = [uri]::UnescapeDataString($decodedUri)
+                            if ($decodedUri -match '["\u201c\u201d\uff02]' -and $decodedUri -match '[\u2028\u2029]') {
+                                $nemesIISRequestCount++
+                                Add-NemesIISEvidence $nemesIISRequests $evidence $Limit
+                            }
+                        }
                         if ($uri -match '\(x\(|/\.\.\?|\\\.\.\\\.\.|%2e%2e|webresource\.axd') {
                             $requestShapeCount++
                             Add-NemesIISEvidence $requestShapes $evidence $Limit
@@ -639,6 +654,8 @@ function Read-NemesIISLogs {
     }
     [pscustomobject]@{
         Indicators = $indicators.ToArray(); IndicatorCount = $indicatorCount
+        NemesIISRequests = $nemesIISRequests.ToArray(); NemesIISRequestCount = $nemesIISRequestCount
+        NemesIISRequestSkipped = $nemesIISRequestSkipped
         RequestShapes = $requestShapes.ToArray(); RequestShapeCount = $requestShapeCount
         RequestShapeMissingFields = $requestShapeMissingFields; RequestShapeRows = $requestShapeRows
         Responses = $responses.ToArray(); ResponseCount = $responseCount
@@ -965,6 +982,12 @@ function Invoke-NemesIISChecks {
         $a = Get-Analysis
         $state = 'Completed'; if ($a.IndicatorCount -gt 0) { $state = 'Review' }
         New-Outcome $a.Indicators 'String matches are heuristic leads; no matches do not rule out compromise.' $state $a.IndicatorCount
+    }
+    Invoke-Check NemesIISRequestShapes {
+        $a = Get-Analysis
+        $state = 'Completed'; if ($a.NemesIISRequestCount -gt 0) { $state = 'Review' }
+        if ($a.ParseIssues -gt 0 -or $a.RequestShapeMissingFields -gt 0 -or $a.RequestShapeRows -eq 0 -or $a.NemesIISRequestSkipped -gt 0) { $state = 'Warning' }
+        New-Outcome $a.NemesIISRequests "CVE-2026-142748 filename-breakout characters are investigation leads, not proof of execution. Correlate with compiler and worker activity; no match does not rule out compromise. Parsed rows=$($a.RequestShapeRows); missing URI fields=$($a.RequestShapeMissingFields); URI rows skipped over 32768 characters=$($a.NemesIISRequestSkipped). $($a.ParseNote)" $state $a.NemesIISRequestCount
     }
     Invoke-Check IISRequestShapes {
         $a = Get-Analysis

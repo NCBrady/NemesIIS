@@ -3,8 +3,10 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 1.3
-Released: 2026-12-16
+Version: 1.4
+Released: 2026-12-17
+Version history (record every future version change here):
+1.4 - 2026/12/17 - Add NemesIIS filename-breakout request leads, with coverage warnings and regression tests.
 Run in elevated Windows PowerShell 5.1 with -STA.
 #>
 #Requires -Version 5.1
@@ -441,7 +443,7 @@ $controls.Export.Add_Click({
         try {
             $report = [ordered]@{
                 Application = 'NemesIIS SCCM / IIS verification'; Author = 'Niall Brady'
-                Version = $script:NemesIISVersion; ReleaseDate = '2026-12-16'; CVE = 'CVE-2026-142748'
+                Version = $script:NemesIISVersion; ReleaseDate = '2026-12-17'; CVE = 'CVE-2026-142748'
                 RelatedCVE = 'CVE-2026-105519'; MicrosoftArticle = $microsoftUrl; Blog = $blogUrl
                 MicrosoftSecurityBlog = $securityBlogUrl
                 RunStatus = $state.RunStatus; Started = $state.Started; Finished = $state.Finished
@@ -471,7 +473,7 @@ $controls.About.Add_Click({
     $text.Text = @"
 NemesIIS SCCM / IIS verification
 Author: Niall Brady
-Version: $script:NemesIISVersion | Released: 16 December 2026
+Version: $script:NemesIISVersion | Released: 17 December 2026
 
 Help: Extract the complete ZIP and double-click Start-NemesIIS.cmd. Approve the Windows administrator request, then review the download-trust prompt and choose Yes only if you trust the files. Enter localhost or domain server names, choose a role label, confirm paths/dates, and run the selected checks. Select a result to see its evidence; export JSON for all retained rows. Evidence previews are capped at 64000 characters for responsiveness.
 
@@ -488,6 +490,8 @@ Microsoft also describes a self-propagating worm and a separate IIS vulnerabilit
 The CMG inventory uses Configuration Manager access on a site server. It does not check Azure instance builds, enhanced security or CMG health. If a CMG is present, follow Microsoft's CMG guidance before considering an OS upgrade.
 
 The ASP.NET artifact check looks for suspicious compiled build records and assemblies. It does not export their contents. Cache cleanup, custom locations and other variants can prevent detection.
+
+The NemesIIS filename-breakout check searches retained W3C URI fields for a quote and Unicode line separator, including encoded forms. Matches require investigation and do not establish execution; missing logs, fields or other variants limit coverage.
 
 Niall's article describes unauthenticated exploitation of IIS / ASP.NET on .NET Framework through crafted HTTP request paths and reports active attacks. SCCM primary servers and distribution points hosting IIS should be assessed.
 

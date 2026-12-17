@@ -130,6 +130,38 @@ GET /missing-query 200
     Assert-Equal $shapes.RequestShapeMissingFields 1 'Missing W3C URI query fields are reported'
     Assert-Equal $shapes.RequestShapeRows 5 'Parsed request rows are counted even when URI fields are absent'
 
+    $breakoutLog = Join-Path $temp 'nemesiis-breakout.log'
+    $literalQuote = [string][char]0x201c
+    $literalSeparator = [string][char]0x2029
+    $breakoutLines = @(
+        '#Fields: cs-method cs-uri-stem cs-uri-query sc-status',
+        'GET /page%E2%80%9D%E2%80%A8 - 200',
+        'GET /page%ef%bc%82 value=%e2%80%a9 500',
+        'GET /page%25E2%2580%259C%25E2%2580%25A8 - 404',
+        ('GET /page' + $literalQuote + $literalSeparator + ' - 200'),
+        'GET /page%22%E2%80%A8 - 200',
+        'GET /only%E2%80%9D - 200',
+        'GET /only%E2%80%A8 - 200',
+        'GET /invalid%XX - 200',
+        'GET /normal - 200',
+        '#Fields: cs-method cs-uri-stem cs-uri-query sc-status cs(User-Agent)',
+        'GET /normal - 200 %22%E2%80%A8',
+        '#Fields: cs-method cs-uri-stem sc-status',
+        'GET /missing-query 200',
+        'bad row',
+        '#Fields: cs-method cs-uri-stem cs-uri-query sc-status',
+        ('GET /' + ('a' * 32769) + ' - 200')
+    )
+    [IO.File]::WriteAllLines($breakoutLog, [string[]]$breakoutLines, (New-Object Text.UTF8Encoding($true)))
+    $breakouts = Read-NemesIISLogs -Files @(Get-Item -LiteralPath $breakoutLog) -Limit 2
+    Assert-Equal $breakouts.NemesIISRequestCount 5 'Breakout leads include encoded, double-encoded, split and literal characters, but not unrelated fields'
+    Assert-Equal $breakouts.NemesIISRequests.Count 2 'Breakout evidence is capped while all matches are counted'
+    Assert-Equal $breakouts.NemesIISRequests[0].LineNumber 2 'Breakout evidence retains the original log location'
+    Assert-True ($breakouts.NemesIISRequests[0].Line -match '%E2%80%9D') 'Breakout evidence retains the original encoded request'
+    Assert-Equal $breakouts.RequestShapeMissingFields 1 'Incomplete URI fields are reported for breakout analysis'
+    Assert-Equal $breakouts.NemesIISRequestSkipped 1 'Oversized URIs are reported rather than passed to the decoder'
+    Remove-Item -LiteralPath $breakoutLog
+
     $script:events = @(
         (New-TestEvent ([datetime]'2026-12-10') '<Data Name="TokenElevationType"/><Data Name="CommandLine">cmd /c whoami</Data><Data Name="NewProcessName">C:\Windows\cmd.exe</Data><Data Name="ParentProcessName">C:\Windows\System32\inetsrv\w3wp.exe</Data>'),
         (New-TestEvent ([datetime]'2026-11-10') '<Data Name="NewProcessName">C:\Windows\cmd.exe</Data><Data Name="CreatorProcessName">C:\Windows\System32\inetsrv\w3wp.exe</Data>'),
@@ -372,7 +404,7 @@ GET /missing-query 200
         EventSince = [datetime]'2026-11-01'; FollowUpSince = [datetime]'2026-12-09'
     }
     $results = @(Invoke-NemesIISChecks $options)
-    Assert-Equal $results.Count 27 'All checks, including ASP.NET artifact scanning, are represented'
+    Assert-Equal $results.Count 28 'All checks, including NemesIIS request leads, are represented'
     Assert-Equal $script:scanCalls 1 'Both update assessments share one Windows Update scan'
     Assert-Equal @($results | Where-Object Status -eq 'Error').Count 0 'All checks execute with mocked server APIs'
     $updates = $results | Where-Object CheckId -eq 'Updates'
@@ -389,7 +421,29 @@ GET /missing-query 200
     Assert-Equal ($results | Where-Object CheckId -eq 'PatchAssessment').Status 'Warning' 'Empty update scan never claims protection'
     $shapeCheck = $results | Where-Object CheckId -eq 'IISRequestShapes'
     Assert-True ($shapeCheck.Status -eq 'Warning' -and $shapeCheck.Total -eq 3) 'Request-shape check retains matches and warns about incomplete URI fields'
-    Write-Output 'PASS: All 27 checks, shared update scan, date windows and incomplete evidence'
+    Write-Output 'PASS: All 28 checks, shared update scan, date windows and incomplete evidence'
+
+    $breakoutRoot = Join-Path $temp 'breakout-check'
+    [void](New-Item -ItemType Directory -Path $breakoutRoot)
+    [IO.File]::WriteAllLines((Join-Path $breakoutRoot 'fixture.log'), [string[]]$breakoutLines, (New-Object Text.UTF8Encoding($true)))
+    $breakoutOptions = $options.Clone()
+    $breakoutOptions.LogPath = $breakoutRoot; $breakoutOptions.CheckIds = @('NemesIISRequestShapes')
+    $breakoutResult = @(Invoke-NemesIISChecks $breakoutOptions)[0]
+    Assert-True ($breakoutResult.Status -eq 'Warning' -and $breakoutResult.Total -eq 5 -and $breakoutResult.Truncated) 'Breakout matches survive incomplete coverage and evidence limits'
+    Assert-True ($breakoutResult.Summary -match 'characters=1') 'Oversized URI coverage gap is surfaced'
+    Assert-True ((ConvertTo-NemesIISViewResult -Result $breakoutResult -Target 'localhost').InvestigationLead) 'Breakout matches surface incident guidance'
+    [IO.File]::WriteAllLines((Join-Path $breakoutRoot 'fixture.log'), [string[]]$breakoutLines[0..1])
+    $breakoutResult = @(Invoke-NemesIISChecks $breakoutOptions)[0]
+    Assert-True ($breakoutResult.Status -eq 'Review' -and $breakoutResult.Total -eq 1) 'Complete logs with breakout matches require review'
+    [IO.File]::WriteAllLines((Join-Path $breakoutRoot 'fixture.log'), [string[]]@($breakoutLines[0], 'GET /normal - 200'))
+    $breakoutResult = @(Invoke-NemesIISChecks $breakoutOptions)[0]
+    Assert-True ($breakoutResult.Status -eq 'Completed' -and $breakoutResult.Total -eq 0 -and $breakoutResult.Summary -match 'no match does not rule out') 'Clean results do not assert protection'
+    [IO.File]::WriteAllLines((Join-Path $breakoutRoot 'fixture.log'), [string[]]@($breakoutLines[0]))
+    $breakoutResult = @(Invoke-NemesIISChecks $breakoutOptions)[0]
+    Assert-True ($breakoutResult.Status -eq 'Warning' -and $breakoutResult.Summary -match 'Parsed rows=0') 'Empty logs warn about missing breakout coverage'
+    Remove-Item -LiteralPath (Join-Path $breakoutRoot 'fixture.log')
+    Remove-Item -LiteralPath $breakoutRoot
+    Write-Output 'PASS: NemesIIS request breakout detection, evidence, coverage and incident guidance'
 
     $aspOptions = $options.Clone(); $aspOptions.CheckIds = @('AspNetArtifacts'); $aspOptions.AspNetTempPaths = @($aspRoot)
     $aspResult = @(Invoke-NemesIISChecks $aspOptions)[0]

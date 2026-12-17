@@ -1,8 +1,8 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 1.3
-- **Release date:** 16 December 2026
+- **Version:** 1.4
+- **Release date:** 17 December 2026
 
 A read-only Windows PowerShell UI based on
 [the original snippets](./snippets%20for%20testing%20and%20verifying%20against%20nemesiss%20CVE.ps1).
@@ -125,7 +125,7 @@ server using a different antivirus may not provide Defender preferences.
 5. Optionally add custom ASP.NET compilation cache directories under
    **Additional ASP.NET temporary roots**. The four standard Framework and
    Framework64 .NET 2.0 and 4.0 temporary roots are checked automatically.
-6. Run all 27 checks (selected initially), or a subset. Collection runs in a
+6. Run all 28 checks (selected initially), or a subset. Collection runs in a
    background PowerShell runspace; select rows to inspect prepared evidence. Cancel
    retains completed results and labels the report as partial. A new run
    replaces the previous results.
@@ -148,7 +148,7 @@ limit; full matching counts are unchanged.
 ## Checks and interpretation
 
 All snippet operations are represented, plus separate .NET and IIS CVE update
-assessments, CMG inventory, ASP.NET compilation artifact leads, IIS
+assessments, CMG inventory, ASP.NET compilation artifact leads, NemesIIS and IIS
 request-shape leads, known worm-task names, a Defender exclusions inventory
 and historical process, task-creation and Defender-change hunts:
 three update/package inventories;
@@ -258,6 +258,25 @@ the server is protected or compromised. Unselected checks and checks that
 did not return a result (for example after cancellation) have no colour;
 no overall protection verdict is calculated. Multiple servers produce
 separate results for each selected check.
+
+### NemesIIS request leads
+
+The filename-breakout check examines W3C `cs-uri-stem` and `cs-uri-query`
+together for a quote and a Unicode line or paragraph separator. It considers
+literal characters and up to two layers of percent-encoding, without requiring
+WinSxS, a cookieless token, a long URI, or a particular payload string.
+Evidence includes the original log line; protect exported reports as sensitive.
+Matches indicate requests to investigate, not successful compilation or
+execution. Correlate them with compiler events, application deployments and
+other endpoint evidence. Missing URI fields, malformed or empty logs produce
+coverage warnings, as do URI rows over 32,768 characters, which are skipped by
+this check. Normalization, missing logs, deeper encodings and different
+exploit variants can still conceal activity; no matches do not rule it out.
+Also inspect HTTPERR, proxy and WAF logs using your security tools: this check
+reads only the configured IIS log root.
+
+This heuristic is based on [TrustedSec's NemesIIS detection research](https://trustedsec.com/blog/nemesiis-detection-and-response)
+and complements [Microsoft's guidance](https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/).
 
 ### Separate IIS vulnerability and worm leads
 
@@ -453,8 +472,11 @@ on a Linux workstation.
 ## Version history
 
 Each published code update increments the application version: 1.0 through
-1.9, then 2.0 through 2.9, and so on.
+1.9, then 2.0 through 2.9, and so on. Record each future version change and
+its date in the version history in the main UI script as well.
 
+- **1.4 - 17 December 2026:** add NemesIIS filename-breakout request leads
+  with coverage warnings and regression tests.
 - **1.3 - 16 December 2026:** add ASP.NET compilation artifact indicators
   and custom cache roots, without exporting payload contents.
 - **1.2 - 16 December 2026:** fix the launcher path to Windows PowerShell;
