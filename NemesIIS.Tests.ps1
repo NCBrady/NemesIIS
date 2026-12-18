@@ -404,7 +404,7 @@ GET /missing-query 200
         EventSince = [datetime]'2026-11-01'; FollowUpSince = [datetime]'2026-12-09'
     }
     $results = @(Invoke-NemesIISChecks $options)
-    Assert-Equal $results.Count 28 'All checks, including NemesIIS request leads, are represented'
+    Assert-Equal $results.Count 29 'All checks, including likely attack requests, are represented'
     Assert-Equal $script:scanCalls 1 'Both update assessments share one Windows Update scan'
     Assert-Equal @($results | Where-Object Status -eq 'Error').Count 0 'All checks execute with mocked server APIs'
     $updates = $results | Where-Object CheckId -eq 'Updates'
@@ -421,7 +421,46 @@ GET /missing-query 200
     Assert-Equal ($results | Where-Object CheckId -eq 'PatchAssessment').Status 'Warning' 'Empty update scan never claims protection'
     $shapeCheck = $results | Where-Object CheckId -eq 'IISRequestShapes'
     Assert-True ($shapeCheck.Status -eq 'Warning' -and $shapeCheck.Total -eq 3) 'Request-shape check retains matches and warns about incomplete URI fields'
-    Write-Output 'PASS: All 28 checks, shared update scan, date windows and incomplete evidence'
+    Write-Output 'PASS: All 29 checks, shared update scan, date windows and incomplete evidence'
+
+    $attackRoot = Join-Path $temp 'attack-check'
+    [void](New-Item -ItemType Directory -Path $attackRoot)
+    $attackLog = Join-Path $attackRoot 'attack.log'
+    $attackLines = @(
+        '#Fields: cs-method cs-uri-stem cs-uri-query sc-status cs(User-Agent)',
+        'GET /%23If+P=0+End+Sub+Shared+Sub+New+End+Sub+%23Const+P=1/Windows/WinSxS/aspnet_webadmin/default.aspx - 404 test',
+        'GET /existing.aspx code=%2553hared%2BSub%2BNew%2BEnd%2BSub%2B%2523If 500 test',
+        'GET /Shared+Sub+New+End+Sub/WinSxS/aspnet_webadmin/default.aspx - 200 test',
+        'GET /WinSxS/aspnet_webadmin/default.aspx - 200 test',
+        'GET /Shared+Sub+New+End+Sub - 200 test',
+        'GET /normal - 200 Shared+Sub+New+End+Sub+%23If',
+        '#Fields: cs-method cs-uri-stem sc-status',
+        'GET /missing-query 200',
+        '#Fields: cs-method cs-uri-stem cs-uri-query sc-status',
+        ('GET /' + ('a' * 32769) + ' - 200'),
+        'bad row'
+    )
+    [IO.File]::WriteAllLines($attackLog, [string[]]$attackLines)
+    $attackOptions = $options.Clone()
+    $attackOptions.LogPath = $attackRoot; $attackOptions.CheckIds = @('NemesIISAttackRequests')
+    $attackResult = @(Invoke-NemesIISChecks $attackOptions)[0]
+    Assert-True ($attackResult.Status -eq 'Action required' -and $attackResult.Total -eq 3 -and $attackResult.Truncated) 'Attack patterns trigger red even when coverage is incomplete and details are capped'
+    Assert-True ($attackResult.Details[0].Line -match '404' -and $attackResult.Details[0].Indicator -match 'constructor and compiler directive') 'Honeypot-shaped 404 retains the original request and reason'
+    Assert-True ($attackResult.Summary -match 'missing URI fields=1' -and $attackResult.Summary -match 'characters=1' -and $attackResult.Summary -match 'do not prove execution') 'High-priority result retains coverage gaps and avoids a compromise verdict'
+    $attackView = ConvertTo-NemesIISViewResult -Result $attackResult -Target 'example-server'
+    Assert-True $attackView.InvestigationLead 'Likely attack requests surface incident guidance'
+    $alert = Get-NemesIISAttackAlert -Results @($attackView)
+    Assert-True ($alert -match 'example-server' -and $alert -match 'do not prove code execution' -and $alert -match 'authorized testing') 'End-of-run alert identifies affected targets without claiming compromise'
+    Assert-True ($null -eq (Get-NemesIISAttackAlert -Results @())) 'No attack finding produces no alert'
+    [IO.File]::WriteAllLines($attackLog, [string[]]$attackLines[0,4,5,6])
+    $attackResult = @(Invoke-NemesIISChecks $attackOptions)[0]
+    Assert-True ($attackResult.Status -eq 'Completed' -and $attackResult.Total -eq 0 -and $attackResult.Summary -match 'No matching') 'Benign partial indicators and non-URI content do not trigger attack alert'
+    [IO.File]::WriteAllLines($attackLog, [string[]]@($attackLines[0]))
+    $attackResult = @(Invoke-NemesIISChecks $attackOptions)[0]
+    Assert-True ($attackResult.Status -eq 'Warning' -and $attackResult.Summary -match 'Parsed rows=0') 'Empty logs warn rather than implying attack coverage'
+    Remove-Item -LiteralPath $attackLog
+    Remove-Item -LiteralPath $attackRoot
+    Write-Output 'PASS: Honeypot-shaped and encoded attack requests, false positives, evidence and alerting'
 
     $breakoutRoot = Join-Path $temp 'breakout-check'
     [void](New-Item -ItemType Directory -Path $breakoutRoot)
@@ -823,6 +862,13 @@ GET /missing-query 200
     $notice = $markup.SelectSingleNode("//w:TextBlock[@x:Name='IncidentNotice']", $ns)
     Assert-Equal $notice.GetAttribute('Visibility') 'Collapsed' 'Investigation notice starts hidden'
     Assert-True ($notice.GetAttribute('Text') -match 'not proof of compromise') 'Investigation notice does not claim compromise'
+    $attackNotice = $markup.SelectSingleNode("//w:TextBlock[@x:Name='AttackNotice']", $ns)
+    Assert-True ($attackNotice.GetAttribute('Visibility') -eq 'Collapsed' -and $attackNotice.GetAttribute('Text') -match 'does not prove execution') 'Attack notice starts hidden and distinguishes requests from compromise'
+    $completeNode = $ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Complete-Run'
+    }, $true)
+    Assert-True ($completeNode.Extent.Text.Contains('Get-NemesIISAttackAlert -Results @($state.Results)') -and $completeNode.Extent.Text.Contains("'Likely NemesIIS attack requests', 'OK', 'Warning'")) 'Completed and partial runs summarize attack results in one warning'
     $disclaimer = $markup.SelectSingleNode("//w:TextBlock[contains(@Text, 'Findings are evidence - not proof of protection or compromise.')]", $ns)
     Assert-True ($null -ne $disclaimer) 'Evidence disclaimer is visible on the main window'
     $statusColumn = $markup.SelectSingleNode("//w:DataGridTemplateColumn[@Header='Status']", $ns)
@@ -905,7 +951,10 @@ GET /missing-query 200
                 $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Receive-Results'
             }, $true)
             $receive = $receiveNode.Body.GetScriptBlock()
-            $controls = @{ IncidentNotice = [pscustomobject]@{ Visibility = 'Collapsed' } }
+            $controls = @{
+                IncidentNotice = [pscustomobject]@{ Visibility = 'Collapsed' }
+                AttackNotice = [pscustomobject]@{ Visibility = 'Collapsed' }
+            }
             $state = @{
                 Output = @($outputData[1], [pscustomobject]@{ Status = 'Error' })
                 Results = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
@@ -917,6 +966,10 @@ GET /missing-query 200
             & $receive
             Assert-Equal $state.Results.Count 3 'Receiving a lead does not add or remove results'
             Assert-Equal $controls.IncidentNotice.Visibility 'Visible' 'Receiving a lead displays the notice'
+            Assert-Equal $controls.AttackNotice.Visibility 'Collapsed' 'An ordinary lead does not display the attack warning'
+            $state.Output += $attackView
+            & $receive
+            Assert-Equal $controls.AttackNotice.Visibility 'Visible' 'Receiving a likely attack result displays the persistent warning'
         }
         $reportAssignment = $ast.Find({
             param($node)
@@ -942,6 +995,29 @@ GET /missing-query 200
         Assert-True ($null -eq $roundTrip.Results[0].PSObject.Properties['EvidenceText']) 'JSON export omits the preview only'
     }
     finally { $pipeline.Dispose() }
+
+    $workerAttackRoot = Join-Path $temp 'worker-attack'
+    [void](New-Item -ItemType Directory -Path $workerAttackRoot)
+    $workerAttackLog = Join-Path $workerAttackRoot 'attack.log'
+    [IO.File]::WriteAllLines($workerAttackLog, [string[]]$attackLines[0..1])
+    $attackPipeline = [powershell]::Create()
+    try {
+        $workerAttackOptions = $options.Clone()
+        $workerAttackOptions.CheckIds = @('NemesIISAttackRequests'); $workerAttackOptions.LogPath = $workerAttackRoot
+        [void]$attackPipeline.AddScript($worker.ToString()).AddArgument((Join-Path $PSScriptRoot 'NemesIIS.Checks.ps1')).
+            AddArgument(@('localhost')).AddArgument($workerAttackOptions)
+        $workerAttackResults = @($attackPipeline.Invoke())
+        Assert-Equal $attackPipeline.Streams.Error.Count 0 'Attack check completes in the actual background worker'
+        Assert-True ($workerAttackResults.Count -eq 1 -and $workerAttackResults[0].Status -eq 'Action required' -and $workerAttackResults[0].InvestigationLead) 'Background worker returns a high-priority attack finding'
+        Assert-True ((Get-NemesIISAttackAlert -Results $workerAttackResults) -match 'localhost') 'Background results produce the end-of-run target alert'
+        $attackJson = ConvertTo-Json -InputObject $workerAttackResults[0] -Depth 8 | ConvertFrom-Json
+        Assert-True ($attackJson.Details[0].Indicator -match 'constructor' -and $attackJson.Details[0].Line -match '404') 'Attack reason and original evidence survive JSON export'
+    }
+    finally {
+        $attackPipeline.Dispose()
+        Remove-Item -LiteralPath $workerAttackLog
+        Remove-Item -LiteralPath $workerAttackRoot
+    }
 
     $savedSystemRoot = [Environment]::GetEnvironmentVariable('SystemRoot')
     $aspPipeline = [powershell]::Create()

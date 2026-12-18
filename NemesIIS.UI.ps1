@@ -3,9 +3,10 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 1.4
-Released: 2026-12-17
+Version: 1.5
+Released: 2026-12-18
 Version history (record every future version change here):
+1.5 - 2026/12/18 - Flag likely NemesIIS attack requests with prominent alerts and evidence.
 1.4 - 2026/12/17 - Add NemesIIS filename-breakout request leads, with coverage warnings and regression tests.
 Run in elevated Windows PowerShell 5.1 with -STA.
 #>
@@ -106,6 +107,9 @@ $securityBlogUrl = 'https://www.microsoft.com/en-us/security/blog/2026/12/11/cri
       <TextBlock x:Name="IncidentNotice" Visibility="Collapsed" Margin="0,4,0,0"
                  Text="Investigation lead detected - not proof of compromise. See Incident guidance."
                  Foreground="#873900" FontWeight="SemiBold" TextWrapping="Wrap"/>
+      <TextBlock x:Name="AttackNotice" Visibility="Collapsed" Margin="0,4,0,0"
+                 Text="Likely NemesIIS attack requests detected - investigate the red results. This does not prove execution or compromise."
+                 Foreground="#A00000" FontWeight="Bold" TextWrapping="Wrap"/>
       <WrapPanel Margin="0,8,0,0">
         <TextBlock Text="Result colours: " FontWeight="SemiBold" VerticalAlignment="Center"/>
         <Border Background="#DDF4DF" BorderBrush="#36823B" BorderThickness="1" Padding="5,2" Margin="0,0,8,3">
@@ -186,7 +190,7 @@ $window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader
 $controls = @{}
 foreach ($name in @('Servers', 'Role', 'LogPath', 'AdditionalPaths', 'AspNetTempPaths', 'PatchSince', 'FileSince',
         'EventSince', 'FollowUpSince', 'DetailLimit', 'Checks', 'Run', 'Cancel', 'Export', 'Incident', 'About',
-        'Results', 'Details', 'Status', 'IncidentNotice', 'VersionLabel')) {
+        'Results', 'Details', 'Status', 'IncidentNotice', 'AttackNotice', 'VersionLabel')) {
     $controls[$name] = $window.FindName($name)
 }
 $controls.PatchSince.SelectedDate = [datetime]'2026-12-08'
@@ -231,6 +235,10 @@ function Receive-Results {
         if ($result.PSObject.Properties['InvestigationLead'] -and $result.InvestigationLead) {
             $controls.IncidentNotice.Visibility = 'Visible'
         }
+        if ($result.PSObject.Properties['CheckId'] -and $result.CheckId -eq 'NemesIISAttackRequests' -and
+                $result.Status -eq 'Action required' -and $result.Total -gt 0) {
+            $controls.AttackNotice.Visibility = 'Visible'
+        }
         $state.Seen++
     }
     while ($state.ErrorsSeen -lt $state.Worker.Streams.Error.Count) {
@@ -265,6 +273,10 @@ function Complete-Run {
     finally {
         $state.Worker.Dispose(); $state.Worker = $null; $state.Handle = $null; $state.StopHandle = $null
         Set-Running $false
+    }
+    $attackAlert = Get-NemesIISAttackAlert -Results @($state.Results)
+    if ($attackAlert) {
+        [void][Windows.MessageBox]::Show($window, $attackAlert, 'Likely NemesIIS attack requests', 'OK', 'Warning')
     }
 }
 
@@ -350,6 +362,7 @@ $controls.Run.Add_Click({
         }
         $state.Results.Clear(); $state.Seen = 0; $state.ErrorsSeen = 0
         $controls.IncidentNotice.Visibility = 'Collapsed'
+        $controls.AttackNotice.Visibility = 'Collapsed'
         $state.CancelRequested = $false; $state.StopHandle = $null
         $state.Options = $options; $state.Targets = $targets
         $state.Started = (Get-Date).ToString('o'); $state.Finished = $null; $state.RunStatus = 'Running'
@@ -443,7 +456,7 @@ $controls.Export.Add_Click({
         try {
             $report = [ordered]@{
                 Application = 'NemesIIS SCCM / IIS verification'; Author = 'Niall Brady'
-                Version = $script:NemesIISVersion; ReleaseDate = '2026-12-17'; CVE = 'CVE-2026-142748'
+                Version = $script:NemesIISVersion; ReleaseDate = '2026-12-18'; CVE = 'CVE-2026-142748'
                 RelatedCVE = 'CVE-2026-105519'; MicrosoftArticle = $microsoftUrl; Blog = $blogUrl
                 MicrosoftSecurityBlog = $securityBlogUrl
                 RunStatus = $state.RunStatus; Started = $state.Started; Finished = $state.Finished
@@ -473,7 +486,7 @@ $controls.About.Add_Click({
     $text.Text = @"
 NemesIIS SCCM / IIS verification
 Author: Niall Brady
-Version: $script:NemesIISVersion | Released: 17 December 2026
+Version: $script:NemesIISVersion | Released: 18 December 2026
 
 Help: Extract the complete ZIP and double-click Start-NemesIIS.cmd. Approve the Windows administrator request, then review the download-trust prompt and choose Yes only if you trust the files. Enter localhost or domain server names, choose a role label, confirm paths/dates, and run the selected checks. Select a result to see its evidence; export JSON for all retained rows. Evidence previews are capped at 64000 characters for responsiveness.
 
@@ -490,6 +503,8 @@ Microsoft also describes a self-propagating worm and a separate IIS vulnerabilit
 The CMG inventory uses Configuration Manager access on a site server. It does not check Azure instance builds, enhanced security or CMG health. If a CMG is present, follow Microsoft's CMG guidance before considering an OS upgrade.
 
 The ASP.NET artifact check looks for suspicious compiled build records and assemblies. It does not export their contents. Cache cleanup, custom locations and other variants can prevent detection.
+
+Likely NemesIIS attack requests are marked Action required, shown in a red notice and summarized once when the run finishes. Authorized tests can match; a request does not prove execution or compromise.
 
 The NemesIIS filename-breakout check searches retained W3C URI fields for a quote and Unicode line separator, including encoded forms. Matches require investigation and do not establish execution; missing logs, fields or other variants limit coverage.
 

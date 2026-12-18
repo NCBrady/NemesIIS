@@ -1,8 +1,8 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 1.4
-- **Release date:** 17 December 2026
+- **Version:** 1.5
+- **Release date:** 18 December 2026
 
 A read-only Windows PowerShell UI based on
 [the original snippets](./snippets%20for%20testing%20and%20verifying%20against%20nemesiss%20CVE.ps1).
@@ -125,7 +125,7 @@ server using a different antivirus may not provide Defender preferences.
 5. Optionally add custom ASP.NET compilation cache directories under
    **Additional ASP.NET temporary roots**. The four standard Framework and
    Framework64 .NET 2.0 and 4.0 temporary roots are checked automatically.
-6. Run all 28 checks (selected initially), or a subset. Collection runs in a
+6. Run all 29 checks (selected initially), or a subset. Collection runs in a
    background PowerShell runspace; select rows to inspect prepared evidence. Cancel
    retains completed results and labels the report as partial. A new run
    replaces the previous results.
@@ -136,7 +136,9 @@ server using a different antivirus may not provide Defender preferences.
 The app starts maximized. Its version appears in the lower-right corner.
 **About** contains the author, version, date, usage help, CVE information and
 article links. **Incident guidance** is available even when suspicion comes
-from sources outside the app.
+from sources outside the app. Likely attack-request findings display a red
+notice and one warning dialog at the end of the run, including a cancelled
+run if the finding was already collected.
 
 Evidence is converted to plain scalar records and formatted in the collection
 worker, not when you click a result. Dates in exported evidence use ISO 8601
@@ -261,6 +263,19 @@ separate results for each selected check.
 
 ### NemesIIS request leads
 
+The **Likely NemesIIS attack requests** check looks for VB `Shared Sub New`
+and `End Sub` in the same W3C URI as a compiler directive (`#If`, `#Const`,
+or `#ExternalSource`) or both `WinSxS` and `aspnet_webadmin`. It detects
+plus-separated and up to twice-percent-decoded forms, including requests that
+do not match the quote/separator heuristic below. Matching rows are marked
+**Action required**, retained with a reason and the original log line, and
+summarized in the warning dialog. A response such as 404 does not by itself
+prove failure or success. Authorized scanning or testing can match; these
+requests suggest an attempt, not confirmed code execution or compromise.
+Preserve the original logs and correlate the timestamps with compiler and
+worker activity, deployments, endpoint telemetry and incident-response
+findings.
+
 The filename-breakout check examines W3C `cs-uri-stem` and `cs-uri-query`
 together for a quote and a Unicode line or paragraph separator. It considers
 literal characters and up to two layers of percent-encoding, without requiring
@@ -277,6 +292,8 @@ reads only the configured IIS log root.
 
 This heuristic is based on [TrustedSec's NemesIIS detection research](https://trustedsec.com/blog/nemesiis-detection-and-response)
 and complements [Microsoft's guidance](https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/).
+The alert separates investigation priority from confirmation of compromise,
+inspired by [Microsoft Defender for Cloud's alert guidance](https://learn.microsoft.com/en-us/azure/defender-for-cloud/alerts-overview).
 
 ### Separate IIS vulnerability and worm leads
 
@@ -475,6 +492,8 @@ Each published code update increments the application version: 1.0 through
 1.9, then 2.0 through 2.9, and so on. Record each future version change and
 its date in the version history in the main UI script as well.
 
+- **1.5 - 18 December 2026:** flag likely NemesIIS attack requests with
+  prominent alerts, evidence and coverage warnings.
 - **1.4 - 17 December 2026:** add NemesIIS filename-breakout request leads
   with coverage warnings and regression tests.
 - **1.3 - 16 December 2026:** add ASP.NET compilation artifact indicators

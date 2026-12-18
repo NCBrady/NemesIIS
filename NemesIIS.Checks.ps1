@@ -1,11 +1,11 @@
 # NemesIIS verification checks
 # Author: Niall Brady
-# Version: 1.4
-# Released: 2026-12-17
+# Version: 1.5
+# Released: 2026-12-18
 
 Set-StrictMode -Version 2.0
 
-$script:NemesIISVersion = '1.4'
+$script:NemesIISVersion = '1.5'
 $script:NemesIISIncidentGuidance = 'If you suspect a breach, coordinate containment with your incident response team and check whether ASP.NET machine keys or other secrets may have been exposed. Patching does not remove existing malware or persistence, or make previously stolen keys safe. Work with application owners to replace affected keys and secrets, considering application dependencies. Key changes can invalidate authentication cookies or disrupt applications; web-farm nodes may need coordinated keys. Microsoft instructions are general guidance, not Configuration Manager-specific recovery steps; confirm the supported approach before making changes.'
 $script:NemesIISMachineKeyUrl = 'https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/#step-3-if-compromised-replace-exposed-machine-keys'
 $script:NemesIISCMGGuidanceUrl = 'https://learn.microsoft.com/en-us/troubleshoot/mem/configmgr/cloud-services/cve-remediation-site-systems-cmg'
@@ -20,7 +20,8 @@ $script:NemesIISCheckNames = [ordered]@{
     RecentUpdates = 'Last 15 installed updates'
     LogInventory = 'IIS log inventory'
     Indicators = 'Suspicious strings in IIS logs'
-    NemesIISRequestShapes = 'NemesIIS filename-breakout leads'
+    NemesIISAttackRequests = 'Likely NemesIIS attack requests'
+    NemesIISRequestShapes = 'NemesIIS quote / separator leads'
     IISRequestShapes = 'IIS CVE request-shape leads'
     ResponseLines = 'HTTP 500 / 401 / 403 log lines'
     StatusSummary = 'W3C HTTP status summary'
@@ -393,7 +394,7 @@ function ConvertTo-NemesIISViewResult {
             }
             [pscustomobject]$record
         })
-        $investigationLead = $Result.CheckId -in @('Indicators', 'NemesIISRequestShapes', 'WebFiles', 'AspNetArtifacts', 'AdditionalFiles',
+        $investigationLead = $Result.CheckId -in @('Indicators', 'NemesIISAttackRequests', 'NemesIISRequestShapes', 'WebFiles', 'AspNetArtifacts', 'AdditionalFiles',
             'IISProcesses', 'LoaderProcesses', 'PostPatchProcesses', 'WormTasks') -and $Result.Total -gt 0 -and $Result.Status -ne 'Error'
         $preview = "$Target | $($Result.Check) | $($Result.Status)`r`n$($Result.Summary)`r`n" +
             "Total: $($Result.Total) | Evidence truncated: $($Result.Truncated)`r`n`r`n"
@@ -421,6 +422,23 @@ function ConvertTo-NemesIISViewResult {
             EvidenceText = $preview; PreviewTruncated = $previewTruncated; InvestigationLead = $investigationLead
         }
     }
+}
+
+function Get-NemesIISAttackAlert {
+    param([object[]]$Results)
+
+    $attacks = @($Results | Where-Object {
+        $_.PSObject.Properties['CheckId'] -and $_.CheckId -eq 'NemesIISAttackRequests' -and
+            $_.Status -eq 'Action required' -and $_.Total -gt 0
+    })
+    if ($attacks.Count -eq 0) { return }
+    $targets = @($attacks | ForEach-Object { [string]$_.Target } | Select-Object -Unique)
+    $shownTargets = @($targets | Select-Object -First 5) -join ', '
+    if ($targets.Count -gt 5) { $shownTargets += ', ...' }
+    "Likely NemesIIS exploitation attempts found on $($targets.Count) target(s): $shownTargets.`r`n`r`n" +
+        "Investigate the red 'Likely NemesIIS attack requests' results and preserve the original logs. " +
+        "Coordinate with your incident response team, verify patch and restart status, and correlate with host activity.`r`n`r`n" +
+        'These requests may include authorized testing and do not prove code execution or compromise. No matches do not rule out compromise.'
 }
 
 function Add-NemesIISEvidence {
@@ -551,6 +569,7 @@ function Read-NemesIISLogs {
     param([object[]]$Files, [int]$Limit = 500)
 
     $indicators = New-Object 'System.Collections.Generic.List[object]'
+    $attackRequests = New-Object 'System.Collections.Generic.List[object]'
     $nemesIISRequests = New-Object 'System.Collections.Generic.List[object]'
     $requestShapes = New-Object 'System.Collections.Generic.List[object]'
     $responses = New-Object 'System.Collections.Generic.List[object]'
@@ -558,6 +577,7 @@ function Read-NemesIISLogs {
     $statusCounts = @{}
     $groups500 = @{}
     $indicatorCount = 0
+    $attackRequestCount = 0
     $nemesIISRequestCount = 0
     $nemesIISRequestSkipped = 0
     $requestShapeCount = 0
@@ -609,6 +629,17 @@ function Read-NemesIISLogs {
                         else {
                             $decodedUri = [uri]::UnescapeDataString($uri)
                             $decodedUri = [uri]::UnescapeDataString($decodedUri)
+                            $constructor = $decodedUri -match '(?<![a-z0-9_])shared[+\s]+sub[+\s]+new(?![a-z0-9_])' -and
+                                $decodedUri -match '(?<![a-z0-9_])end[+\s]+sub(?![a-z0-9_])'
+                            $directive = $decodedUri -match '#[+\s]*(if|const|externalsource)\b'
+                            $stockPath = $decodedUri -match 'winsxs' -and $decodedUri -match 'aspnet_webadmin'
+                            if ($constructor -and ($directive -or $stockPath)) {
+                                $attackRequestCount++
+                                $reason = if ($directive) { 'VB constructor and compiler directive in URI' } else { 'VB constructor and ASP.NET stock-page path in URI' }
+                                Add-NemesIISEvidence $attackRequests ([pscustomobject]@{
+                                    Path = $file.FullName; LineNumber = $lineNumber; Indicator = $reason; Line = $line
+                                }) $Limit
+                            }
                             if ($decodedUri -match '["\u201c\u201d\uff02]' -and $decodedUri -match '[\u2028\u2029]') {
                                 $nemesIISRequestCount++
                                 Add-NemesIISEvidence $nemesIISRequests $evidence $Limit
@@ -654,6 +685,7 @@ function Read-NemesIISLogs {
     }
     [pscustomobject]@{
         Indicators = $indicators.ToArray(); IndicatorCount = $indicatorCount
+        AttackRequests = $attackRequests.ToArray(); AttackRequestCount = $attackRequestCount
         NemesIISRequests = $nemesIISRequests.ToArray(); NemesIISRequestCount = $nemesIISRequestCount
         NemesIISRequestSkipped = $nemesIISRequestSkipped
         RequestShapes = $requestShapes.ToArray(); RequestShapeCount = $requestShapeCount
@@ -982,6 +1014,15 @@ function Invoke-NemesIISChecks {
         $a = Get-Analysis
         $state = 'Completed'; if ($a.IndicatorCount -gt 0) { $state = 'Review' }
         New-Outcome $a.Indicators 'String matches are heuristic leads; no matches do not rule out compromise.' $state $a.IndicatorCount
+    }
+    Invoke-Check NemesIISAttackRequests {
+        $a = Get-Analysis
+        $state = 'Completed'
+        if ($a.ParseIssues -gt 0 -or $a.RequestShapeMissingFields -gt 0 -or $a.RequestShapeRows -eq 0 -or $a.NemesIISRequestSkipped -gt 0) { $state = 'Warning' }
+        if ($a.AttackRequestCount -gt 0) { $state = 'Action required' }
+        $summary = if ($a.AttackRequestCount -gt 0) { 'Likely NemesIIS exploitation attempts found. Investigate promptly and preserve logs; authorized tests can match. ' } else { 'No matching likely NemesIIS attack requests found in analyzed rows. ' }
+        $summary += "This check looks for VB constructor syntax plus compiler directives or the ASP.NET stock-page path in request URI fields. Requests alone do not prove execution or compromise. No matches do not rule out compromise. Parsed rows=$($a.RequestShapeRows); missing URI fields=$($a.RequestShapeMissingFields); URI rows skipped over 32768 characters=$($a.NemesIISRequestSkipped). $($a.ParseNote)"
+        New-Outcome $a.AttackRequests $summary $state $a.AttackRequestCount
     }
     Invoke-Check NemesIISRequestShapes {
         $a = Get-Analysis
