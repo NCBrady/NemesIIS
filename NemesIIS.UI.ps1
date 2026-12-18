@@ -3,9 +3,11 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 1.5
+Version: 1.7
 Released: 2026-12-18
 Version history (record every future version change here):
+1.7 - 2026/12/18 - Identify selected evidence servers and show attack log paths in the alert.
+1.6 - 2026/12/18 - Show elapsed scan time and the server currently being scanned.
 1.5 - 2026/12/18 - Flag likely NemesIIS attack requests with prominent alerts and evidence.
 1.4 - 2026/12/17 - Add NemesIIS filename-breakout request leads, with coverage warnings and regression tests.
 Run in elevated Windows PowerShell 5.1 with -STA.
@@ -124,7 +126,7 @@ $securityBlogUrl = 'https://www.microsoft.com/en-us/security/blog/2026/12/11/cri
       </WrapPanel>
     </StackPanel>
     <Grid Grid.Row="3">
-      <Grid.RowDefinitions><RowDefinition Height="3*"/><RowDefinition Height="8"/><RowDefinition Height="2*"/></Grid.RowDefinitions>
+      <Grid.RowDefinitions><RowDefinition Height="3*"/><RowDefinition Height="8"/><RowDefinition Height="Auto"/><RowDefinition Height="2*"/></Grid.RowDefinitions>
       <DataGrid x:Name="Results" Grid.Row="0" AutoGenerateColumns="False" IsReadOnly="True"
                 CanUserAddRows="False" SelectionMode="Single" HeadersVisibility="Column">
         <DataGrid.Columns>
@@ -172,14 +174,20 @@ $securityBlogUrl = 'https://www.microsoft.com/en-us/security/blog/2026/12/11/cri
         </DataGrid.Columns>
       </DataGrid>
       <GridSplitter Grid.Row="1" Height="5" HorizontalAlignment="Stretch"/>
-      <TextBox x:Name="Details" Grid.Row="2" IsReadOnly="True" AcceptsReturn="True"
+      <TextBlock x:Name="SelectedResultTarget" Grid.Row="2" Text="Selected result target: none"
+                 FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,4"/>
+      <TextBox x:Name="Details" Grid.Row="3" IsReadOnly="True" AcceptsReturn="True"
                FontFamily="Consolas" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"
                Text="Select a result to see its evidence and collection notes."/>
     </Grid>
     <Grid Grid.Row="4" Margin="0,10,0,0">
       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-      <TextBlock x:Name="Status" Grid.Column="0" Text="Ready. Use an elevated account authorized to read the target servers."
-                 TextWrapping="Wrap"/>
+      <StackPanel Grid.Column="0">
+        <TextBlock x:Name="Status" Text="Ready. Use an elevated account authorized to read the target servers."
+                   TextWrapping="Wrap"/>
+        <TextBlock x:Name="ScanProgress" Text="Elapsed: 00:00:00 | Current server: Not started"
+                   FontWeight="SemiBold" TextWrapping="Wrap"/>
+      </StackPanel>
       <TextBlock x:Name="VersionLabel" Grid.Column="1" FontWeight="SemiBold" Margin="16,0,0,0"
                  HorizontalAlignment="Right" VerticalAlignment="Bottom"/>
     </Grid>
@@ -190,7 +198,7 @@ $window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader
 $controls = @{}
 foreach ($name in @('Servers', 'Role', 'LogPath', 'AdditionalPaths', 'AspNetTempPaths', 'PatchSince', 'FileSince',
         'EventSince', 'FollowUpSince', 'DetailLimit', 'Checks', 'Run', 'Cancel', 'Export', 'Incident', 'About',
-        'Results', 'Details', 'Status', 'IncidentNotice', 'AttackNotice', 'VersionLabel')) {
+        'Results', 'Details', 'SelectedResultTarget', 'Status', 'ScanProgress', 'IncidentNotice', 'AttackNotice', 'VersionLabel')) {
     $controls[$name] = $window.FindName($name)
 }
 $controls.PatchSince.SelectedDate = [datetime]'2026-12-08'
@@ -207,7 +215,8 @@ foreach ($entry in $script:NemesIISCheckNames.GetEnumerator()) {
 
 $state = @{
     Worker = $null; Handle = $null; StopHandle = $null; CancelRequested = $false
-    Output = $null; Seen = 0; ErrorsSeen = 0
+    Output = $null; Seen = 0; ErrorsSeen = 0; ProgressSeen = 0
+    Stopwatch = $null; CurrentTarget = 'Not started'
     Results = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
     Options = $null; Targets = @(); Started = $null; Finished = $null; RunStatus = 'Not started'
 }
@@ -228,7 +237,20 @@ function Set-Running {
     $controls.Cancel.IsEnabled = $Running
     $controls.Export.IsEnabled = -not $Running -and $state.Results.Count -gt 0
 }
+function Update-ScanProgress {
+    $elapsed = [timespan]::Zero
+    if ($null -ne $state.Stopwatch) { $elapsed = $state.Stopwatch.Elapsed }
+    $duration = '{0:00}:{1:00}:{2:00}' -f [math]::Floor($elapsed.TotalHours), $elapsed.Minutes, $elapsed.Seconds
+    $controls.ScanProgress.Text = "Elapsed: $duration | Current server: $($state.CurrentTarget)"
+}
 function Receive-Results {
+    while ($state.ProgressSeen -lt $state.Worker.Streams.Progress.Count) {
+        $progress = $state.Worker.Streams.Progress[$state.ProgressSeen]
+        if ($progress.ActivityId -eq 917 -and $progress.Activity -eq 'NemesIIS server scan') {
+            $state.CurrentTarget = "$($progress.CurrentOperation) ($($progress.StatusDescription))"
+        }
+        $state.ProgressSeen++
+    }
     while ($state.Seen -lt $state.Output.Count) {
         $result = $state.Output[$state.Seen]
         $state.Results.Add($result)
@@ -252,6 +274,15 @@ function Receive-Results {
         $state.ErrorsSeen++
     }
 }
+function Select-FirstAttackResult {
+    $result = @($state.Results | Where-Object {
+        $_.CheckId -eq 'NemesIISAttackRequests' -and $_.Status -eq 'Action required' -and $_.Total -gt 0
+    } | Select-Object -First 1)
+    if ($result.Count -gt 0) {
+        $controls.Results.SelectedItem = $result[0]
+        $controls.Results.ScrollIntoView($result[0])
+    }
+}
 function Complete-Run {
     param([string]$RunStatus)
     $timer.Stop()
@@ -271,18 +302,23 @@ function Complete-Run {
         $controls.Status.Text = "$RunStatus. $($state.Results.Count) results. Review warnings, findings and evidence gaps before drawing conclusions."
     }
     finally {
+        $state.Stopwatch.Stop()
+        $state.CurrentTarget = "None ($RunStatus)"
+        Update-ScanProgress
         $state.Worker.Dispose(); $state.Worker = $null; $state.Handle = $null; $state.StopHandle = $null
         Set-Running $false
     }
     $attackAlert = Get-NemesIISAttackAlert -Results @($state.Results)
     if ($attackAlert) {
         [void][Windows.MessageBox]::Show($window, $attackAlert, 'Likely NemesIIS attack requests', 'OK', 'Warning')
+        Select-FirstAttackResult
     }
 }
 
 $workerScript = {
     param($CorePath, $Targets, $Options)
     $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'Continue'
     try {
         . $CorePath
         $coreText = Get-Content -LiteralPath $CorePath -Raw
@@ -302,7 +338,10 @@ $workerScript = {
         }
         return
     }
+    $targetIndex = 0
     foreach ($target in $Targets) {
+        $targetIndex++
+        Write-Progress -Id 917 -Activity 'NemesIIS server scan' -Status "$targetIndex of $($Targets.Count)" -CurrentOperation $target
         try {
             if ($target -in @('localhost', '.', $env:COMPUTERNAME)) {
                 Invoke-NemesIISChecks -Options $Options | ConvertTo-NemesIISViewResult -Target $target
@@ -360,12 +399,15 @@ $controls.Run.Add_Click({
             AspNetTempPaths = @($controls.AspNetTempPaths.Text -split '\r?\n' |
                 ForEach-Object { $_.Trim() } | Where-Object { $_ })
         }
-        $state.Results.Clear(); $state.Seen = 0; $state.ErrorsSeen = 0
+        $state.Results.Clear(); $state.Seen = 0; $state.ErrorsSeen = 0; $state.ProgressSeen = 0
         $controls.IncidentNotice.Visibility = 'Collapsed'
         $controls.AttackNotice.Visibility = 'Collapsed'
         $state.CancelRequested = $false; $state.StopHandle = $null
         $state.Options = $options; $state.Targets = $targets
         $state.Started = (Get-Date).ToString('o'); $state.Finished = $null; $state.RunStatus = 'Running'
+        $state.Stopwatch = [Diagnostics.Stopwatch]::StartNew(); $state.CurrentTarget = 'Starting...'
+        Update-ScanProgress
+        $controls.SelectedResultTarget.Text = 'Selected result target: none'
         $controls.Details.Text = 'Select a result to see evidence.'
         $state.Worker = [powershell]::Create()
         [void]$state.Worker.AddScript($workerScript.ToString()).AddArgument($corePath).AddArgument($targets).AddArgument($options)
@@ -378,8 +420,11 @@ $controls.Run.Add_Click({
         $timer.Start()
     }
     catch {
-        if ($null -ne $state.Worker -and $null -eq $state.Handle) {
-            $state.Worker.Dispose(); $state.Worker = $null
+        if ($state.RunStatus -eq 'Running' -and $null -eq $state.Handle) {
+            if ($null -ne $state.Worker) { $state.Worker.Dispose(); $state.Worker = $null }
+            $state.Stopwatch.Stop(); $state.CurrentTarget = 'None (failed to start)'
+            $state.RunStatus = 'Failed'; $state.Finished = (Get-Date).ToString('o')
+            Update-ScanProgress
         }
         Show-AppError $_.Exception.Message
     }
@@ -387,6 +432,7 @@ $controls.Run.Add_Click({
 $timer.Add_Tick({
     try {
         Receive-Results
+        Update-ScanProgress
         if ($state.CancelRequested) {
             $controls.Status.Text = "Cancelling: $($state.Results.Count) partial results retained."
             if ($state.StopHandle.IsCompleted) {
@@ -418,6 +464,10 @@ $controls.Results.Add_SelectionChanged({
     try {
         $row = $controls.Results.SelectedItem
         if ($null -ne $row) {
+            $controls.SelectedResultTarget.Text = "Selected result target: $($row.Target)"
+            if ($row.Server -and $row.CheckId -notin @('Connection', 'Worker', 'WorkerInitialization')) {
+                $controls.SelectedResultTarget.Text += " | Reported computer: $($row.Server)"
+            }
             $controls.Details.Text = [string]$row.EvidenceText
         }
     }

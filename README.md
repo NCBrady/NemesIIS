@@ -1,7 +1,7 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 1.5
+- **Version:** 1.7
 - **Release date:** 18 December 2026
 
 A read-only Windows PowerShell UI based on
@@ -126,9 +126,12 @@ server using a different antivirus may not provide Defender preferences.
    **Additional ASP.NET temporary roots**. The four standard Framework and
    Framework64 .NET 2.0 and 4.0 temporary roots are checked automatically.
 6. Run all 29 checks (selected initially), or a subset. Collection runs in a
-   background PowerShell runspace; select rows to inspect prepared evidence. Cancel
-   retains completed results and labels the report as partial. A new run
-   replaces the previous results.
+   background PowerShell runspace; the status area shows elapsed time and the
+   server currently being scanned. Select rows to inspect prepared evidence;
+   the label above it identifies the selected target and reported computer.
+   Cancel retains completed results and labels the report as partial. Elapsed
+   time remains visible when the run finishes; a new run resets it and replaces
+   the previous results.
 7. Export a JSON report containing metadata, targets, options, run status,
    check summaries, counts and evidence. Reports may contain sensitive paths,
    client IPs, log content and process command lines; protect them appropriately.
@@ -138,7 +141,11 @@ The app starts maximized. Its version appears in the lower-right corner.
 article links. **Incident guidance** is available even when suspicion comes
 from sources outside the app. Likely attack-request findings display a red
 notice and one warning dialog at the end of the run, including a cancelled
-run if the finding was already collected.
+run if the finding was already collected. The dialog shows up to two log
+paths sampled from the first 50 retained evidence rows per target, for up to
+five targets; other paths can be omitted. Dismiss it to select and scroll to
+the first attack result. Consult the result or JSON for retained paths and
+line numbers; evidence limits may omit additional matches.
 
 Evidence is converted to plain scalar records and formatted in the collection
 worker, not when you click a result. Dates in exported evidence use ISO 8601
@@ -492,6 +499,9 @@ Each published code update increments the application version: 1.0 through
 1.9, then 2.0 through 2.9, and so on. Record each future version change and
 its date in the version history in the main UI script as well.
 
+- **1.7 - 18 December 2026:** identify selected evidence targets and show
+  attack log paths in the alert.
+- **1.6 - 18 December 2026:** show elapsed scan time and current server.
 - **1.5 - 18 December 2026:** flag likely NemesIIS attack requests with
   prominent alerts, evidence and coverage warnings.
 - **1.4 - 17 December 2026:** add NemesIIS filename-breakout request leads

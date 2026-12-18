@@ -1,11 +1,11 @@
 # NemesIIS verification checks
 # Author: Niall Brady
-# Version: 1.5
+# Version: 1.7
 # Released: 2026-12-18
 
 Set-StrictMode -Version 2.0
 
-$script:NemesIISVersion = '1.5'
+$script:NemesIISVersion = '1.7'
 $script:NemesIISIncidentGuidance = 'If you suspect a breach, coordinate containment with your incident response team and check whether ASP.NET machine keys or other secrets may have been exposed. Patching does not remove existing malware or persistence, or make previously stolen keys safe. Work with application owners to replace affected keys and secrets, considering application dependencies. Key changes can invalidate authentication cookies or disrupt applications; web-farm nodes may need coordinated keys. Microsoft instructions are general guidance, not Configuration Manager-specific recovery steps; confirm the supported approach before making changes.'
 $script:NemesIISMachineKeyUrl = 'https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/#step-3-if-compromised-replace-exposed-machine-keys'
 $script:NemesIISCMGGuidanceUrl = 'https://learn.microsoft.com/en-us/troubleshoot/mem/configmgr/cloud-services/cve-remediation-site-systems-cmg'
@@ -396,7 +396,9 @@ function ConvertTo-NemesIISViewResult {
         })
         $investigationLead = $Result.CheckId -in @('Indicators', 'NemesIISAttackRequests', 'NemesIISRequestShapes', 'WebFiles', 'AspNetArtifacts', 'AdditionalFiles',
             'IISProcesses', 'LoaderProcesses', 'PostPatchProcesses', 'WormTasks') -and $Result.Total -gt 0 -and $Result.Status -ne 'Error'
-        $preview = "$Target | $($Result.Check) | $($Result.Status)`r`n$($Result.Summary)`r`n" +
+        $preview = "Selected target: $Target`r`n"
+        if ($Result.Server) { $preview += "Reported computer: $($Result.Server)`r`n" }
+        $preview += "$($Result.Check) | $($Result.Status)`r`n$($Result.Summary)`r`n" +
             "Total: $($Result.Total) | Evidence truncated: $($Result.Truncated)`r`n`r`n"
         if ($investigationLead) {
             $preview += "Investigation lead, not proof of compromise.`r`n$script:NemesIISIncidentGuidance`r`n" +
@@ -433,9 +435,28 @@ function Get-NemesIISAttackAlert {
     })
     if ($attacks.Count -eq 0) { return }
     $targets = @($attacks | ForEach-Object { [string]$_.Target } | Select-Object -Unique)
-    $shownTargets = @($targets | Select-Object -First 5) -join ', '
-    if ($targets.Count -gt 5) { $shownTargets += ', ...' }
-    "Likely NemesIIS exploitation attempts found on $($targets.Count) target(s): $shownTargets.`r`n`r`n" +
+    $lines = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($target in @($targets | Select-Object -First 5)) {
+        $lines.Add("Target: $target")
+        $paths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($attack in @($attacks | Where-Object { $_.Target -eq $target })) {
+            if ($null -eq $attack.PSObject.Properties['Details']) { continue }
+            foreach ($detail in @($attack.Details | Select-Object -First 50)) {
+                if ($null -ne $detail.PSObject.Properties['Path'] -and
+                        -not [string]::IsNullOrWhiteSpace([string]$detail.Path) -and $paths.Add([string]$detail.Path)) {
+                    $lines.Add("  Log: $($detail.Path)")
+                    if ($paths.Count -ge 2) { break }
+                }
+            }
+            if ($paths.Count -ge 2) { break }
+        }
+        if ($paths.Count -eq 0) { $lines.Add('  Log path unavailable in retained evidence.') }
+    }
+    if ($targets.Count -gt 5) { $lines.Add('Additional targets are listed in the results.') }
+    "Likely NemesIIS exploitation attempts found on $($targets.Count) target(s).`r`n`r`n" +
+        (($lines.ToArray()) -join "`r`n") + "`r`n`r`n" +
+        "Showing up to two log paths from the first 50 retained evidence rows per target; other logs may be omitted. " +
+        "Select the attack result or export JSON for retained paths and line numbers.`r`n`r`n" +
         "Investigate the red 'Likely NemesIIS attack requests' results and preserve the original logs. " +
         "Coordinate with your incident response team, verify patch and restart status, and correlate with host activity.`r`n`r`n" +
         'These requests may include authorized testing and do not prove code execution or compromise. No matches do not rule out compromise.'

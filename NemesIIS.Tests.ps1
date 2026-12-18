@@ -451,6 +451,33 @@ GET /missing-query 200
     Assert-True $attackView.InvestigationLead 'Likely attack requests surface incident guidance'
     $alert = Get-NemesIISAttackAlert -Results @($attackView)
     Assert-True ($alert -match 'example-server' -and $alert -match 'do not prove code execution' -and $alert -match 'authorized testing') 'End-of-run alert identifies affected targets without claiming compromise'
+    Assert-True ($alert.Contains([string]$attackView.Details[0].Path)) 'Attack alert includes the retained log path for the affected target'
+    $otherAttack = $attackView.PSObject.Copy()
+    $otherAttack.Target = 'other.example.test'
+    $otherAttack.Details = @(
+        [pscustomobject]@{ Path = 'C:\inetpub\logs\W3SVC1\first.log'; Line = 'private payload' },
+        [pscustomobject]@{ Path = 'C:\inetpub\logs\W3SVC1\first.log' },
+        [pscustomobject]@{ Path = 'C:\inetpub\logs\W3SVC2\second.log' },
+        [pscustomobject]@{ Path = 'C:\inetpub\logs\W3SVC3\third.log' }
+    )
+    $multiAlert = Get-NemesIISAttackAlert -Results @($attackView, $otherAttack)
+    Assert-True ($multiAlert -match '(?s)Target: other\.example\.test.*first\.log.*second\.log' -and $multiAlert -notmatch 'third\.log|private payload') 'Alert associates capped, unique log paths with the correct target without copying payloads'
+    Assert-True ($multiAlert -match 'first 50 retained evidence rows' -and $multiAlert -match 'other logs may be omitted') 'Alert explains sampled and potentially incomplete paths'
+    $otherAttack.Details = @(
+        @(1..50 | ForEach-Object { [pscustomobject]@{ Path = 'C:\logs\repeated.log' } })
+        [pscustomobject]@{ Path = 'C:\logs\after-sample.log' }
+    )
+    $sampledAlert = Get-NemesIISAttackAlert -Results @($otherAttack)
+    Assert-True ($sampledAlert -match 'repeated\.log' -and $sampledAlert -notmatch 'after-sample\.log') 'Alert samples no more than 50 retained rows per target'
+    $manyAttacks = @(1..6 | ForEach-Object {
+        $copy = $attackView.PSObject.Copy()
+        $copy.Target = "host$_.example.test"
+        $copy
+    })
+    $manyAlert = Get-NemesIISAttackAlert -Results $manyAttacks
+    Assert-True ($manyAlert -match '6 target\(s\)' -and $manyAlert -match 'host5\.example\.test' -and $manyAlert -notmatch 'host6\.example\.test' -and $manyAlert -match 'Additional targets') 'Alert bounds the target list and reports omitted targets'
+    $otherAttack.Details = @()
+    Assert-True ((Get-NemesIISAttackAlert -Results @($otherAttack)) -match 'Log path unavailable in retained evidence') 'Missing retained paths are explicitly identified'
     Assert-True ($null -eq (Get-NemesIISAttackAlert -Results @())) 'No attack finding produces no alert'
     [IO.File]::WriteAllLines($attackLog, [string[]]$attackLines[0,4,5,6])
     $attackResult = @(Invoke-NemesIISChecks $attackOptions)[0]
@@ -835,12 +862,17 @@ GET /missing-query 200
     $ns.AddNamespace('w', 'http://schemas.microsoft.com/winfx/2006/xaml/presentation')
     $ns.AddNamespace('x', 'http://schemas.microsoft.com/winfx/2006/xaml')
     Assert-True ($null -ne $markup.SelectSingleNode("//w:TextBox[@x:Name='AspNetTempPaths']", $ns)) 'Custom ASP.NET cache input is available'
+    $scanProgress = $markup.SelectSingleNode("//w:TextBlock[@x:Name='ScanProgress']", $ns)
+    Assert-True ($null -ne $scanProgress -and $scanProgress.GetAttribute('Text') -match 'Elapsed: 00:00:00.*Current server: Not started') 'Elapsed time and current server are visible before scanning'
+    $selectedTarget = $markup.SelectSingleNode("//w:TextBlock[@x:Name='SelectedResultTarget']", $ns)
+    Assert-True ($null -ne $selectedTarget -and $selectedTarget.GetAttribute('Text') -match 'target: none') 'The evidence pane identifies which result target is selected'
     $runNode = $ast.Find({
         param($node)
         $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
             $node.Expression.Extent.Text -eq '$controls.Run' -and $node.Member.Value -eq 'Add_Click'
     }, $true)
     Assert-True ($runNode.Extent.Text.Contains('$controls.AspNetTempPaths.Text')) 'Run action passes custom ASP.NET roots to the worker'
+    Assert-True ($runNode.Extent.Text.Contains('$state.ProgressSeen = 0') -and $runNode.Extent.Text.Contains('[Diagnostics.Stopwatch]::StartNew()')) 'A new run resets progress and starts a fresh elapsed timer'
     $versionLabel = $markup.SelectSingleNode("//w:TextBlock[@x:Name='VersionLabel']", $ns)
     Assert-Equal $versionLabel.GetAttribute('Grid.Column') '1' 'Version occupies the right-hand status column'
     Assert-Equal $versionLabel.GetAttribute('HorizontalAlignment') 'Right' 'Version is aligned to the bottom right'
@@ -869,6 +901,7 @@ GET /missing-query 200
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Complete-Run'
     }, $true)
     Assert-True ($completeNode.Extent.Text.Contains('Get-NemesIISAttackAlert -Results @($state.Results)') -and $completeNode.Extent.Text.Contains("'Likely NemesIIS attack requests', 'OK', 'Warning'")) 'Completed and partial runs summarize attack results in one warning'
+    Assert-True ($completeNode.Extent.Text.Contains('Select-FirstAttackResult')) 'After the alert, the first attack result is selected'
     $disclaimer = $markup.SelectSingleNode("//w:TextBlock[contains(@Text, 'Findings are evidence - not proof of protection or compromise.')]", $ns)
     Assert-True ($null -ne $disclaimer) 'Evidence disclaimer is visible on the main window'
     $statusColumn = $markup.SelectSingleNode("//w:DataGridTemplateColumn[@Header='Status']", $ns)
@@ -958,7 +991,8 @@ GET /missing-query 200
             $state = @{
                 Output = @($outputData[1], [pscustomobject]@{ Status = 'Error' })
                 Results = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
-                Seen = 0; ErrorsSeen = 0; Worker = [pscustomobject]@{ Streams = [pscustomobject]@{ Error = @() } }
+                Seen = 0; ErrorsSeen = 0; ProgressSeen = 0
+                Worker = [pscustomobject]@{ Streams = [pscustomobject]@{ Error = @(); Progress = @() } }
             }
             & $receive
             Assert-Equal $controls.IncidentNotice.Visibility 'Collapsed' 'Ordinary results and errors do not display the notice'
@@ -1062,6 +1096,7 @@ GET /missing-query 200
     $remotedResult = [Management.Automation.PSSerializer]::Deserialize(
         [Management.Automation.PSSerializer]::Serialize($largeResult))
     $remoteView = ConvertTo-NemesIISViewResult -Result $remotedResult -Target 'dp.example.test'
+    Assert-True ($remoteView.EvidenceText -match 'Selected target: dp\.example\.test' -and $remoteView.EvidenceText -match 'Reported computer: mock') 'Prepared evidence identifies its target and reported computer'
     $remoteEvidence = ConvertTo-Json -InputObject $remoteView.Details -Depth 4 | ConvertFrom-Json
     Assert-Equal $remoteEvidence[0].PackageState 'Friday' 'Remoted enums retain readable state names'
     Assert-True ($remoteView.Details[0].InstalledOn -is [string]) 'Remoted dates remain scalar text'
@@ -1072,22 +1107,44 @@ GET /missing-query 200
             $node.Expression.Extent.Text -eq '$controls.Results' -and $node.Member.Value -eq 'Add_SelectionChanged'
     }, $true)
     $selectionHandler = $selectionNode.Arguments[0].ScriptBlock.GetScriptBlock()
-    $selectionRow = [pscustomobject]@{ EvidenceText = $viewResult.EvidenceText }
+    $selectionRow = [pscustomobject]@{ Target = 'localhost'; Server = 'PRIMARY01'; CheckId = 'ResponseLines'; EvidenceText = $viewResult.EvidenceText }
     $selectionRow | Add-Member -MemberType ScriptProperty -Name Details -Value {
         throw 'Result selection must not read or serialize raw evidence.'
     }
     $controls = @{
         Results = [pscustomobject]@{ SelectedItem = $selectionRow }
         Details = [pscustomobject]@{ Text = '' }
+        SelectedResultTarget = [pscustomobject]@{ Text = '' }
     }
     $selectionWatch = [Diagnostics.Stopwatch]::StartNew()
     for ($i = 0; $i -lt 100; $i++) { & $selectionHandler }
     $selectionWatch.Stop()
     Assert-Equal $controls.Details.Text $viewResult.EvidenceText 'Actual selection handler displays prepared evidence'
+    Assert-Equal $controls.SelectedResultTarget.Text 'Selected result target: localhost | Reported computer: PRIMARY01' 'Local evidence identifies both target and reporting computer'
     Assert-True ($selectionWatch.ElapsedMilliseconds -lt 2000) '100 selections finish within two seconds without raw-evidence getters'
+    $controls.Results.SelectedItem = [pscustomobject]@{ Target = 'web.example.test'; Server = 'WEB01'; CheckId = 'Indicators'; EvidenceText = 'Remote evidence' }
+    & $selectionHandler
+    Assert-Equal $controls.SelectedResultTarget.Text 'Selected result target: web.example.test | Reported computer: WEB01' 'Selecting a remote row updates the evidence target'
+    Assert-Equal $controls.Details.Text 'Remote evidence' 'Selecting a remote row displays the corresponding evidence'
+    $controls.Results.SelectedItem = [pscustomobject]@{ Target = 'bad.example.test'; Server = 'bad.example.test'; CheckId = 'Connection'; EvidenceText = 'Access denied' }
+    & $selectionHandler
+    Assert-Equal $controls.SelectedResultTarget.Text 'Selected result target: bad.example.test' 'Connection errors do not claim a target reported its computer name'
     $controls.Results.SelectedItem = $null
     & $selectionHandler
-    Assert-Equal $controls.Details.Text $viewResult.EvidenceText 'Clearing selection does not throw or erase evidence'
+    Assert-Equal $controls.Details.Text 'Access denied' 'Clearing selection does not throw or erase evidence'
+    & {
+        $selectNode = $ast.Find({
+            param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Select-FirstAttackResult'
+        }, $true)
+        $select = $selectNode.Body.GetScriptBlock()
+        $grid = [pscustomobject]@{ SelectedItem = $null; ScrolledItem = $null }
+        $grid | Add-Member ScriptMethod ScrollIntoView { param($Item) $this.ScrolledItem = $Item }
+        $controls = @{ Results = $grid }
+        $state = @{ Results = @($outputData[0], $attackView) }
+        & $select
+        Assert-True ($grid.SelectedItem -eq $attackView -and $grid.ScrolledItem -eq $attackView) 'Alert selects and scrolls to the first actual attack result'
+    }
     Write-Output "PASS: Bounded previews, complete evidence export and 100 result selections ($($selectionWatch.ElapsedMilliseconds) ms)"
 
     $remoteMocks = @'
@@ -1116,6 +1173,96 @@ function Invoke-Command {
     }
     finally { $remotePipeline.Dispose() }
     Write-Output 'PASS: UI XML, real background runspace, mocked remote dispatch and JSON evidence export'
+
+    $progressMocks = @'
+function New-PSSessionOption {
+    param($OpenTimeout, $OperationTimeout)
+    @{}
+}
+function Invoke-Command {
+    param($ComputerName, $Authentication, $SessionOption, $ScriptBlock, $ArgumentList, $ErrorAction)
+    Start-Sleep -Milliseconds 800
+    if ($ComputerName -eq 'first.example.test') { throw 'Mock connection failed' }
+    & $ScriptBlock $ArgumentList
+}
+'@
+    $progressPipeline = [powershell]::Create()
+    try {
+        [void]$progressPipeline.AddScript($progressMocks + "`n" + '$worker = {' + $worker.ToString() + '}; & $worker @args').
+            AddArgument((Join-Path $PSScriptRoot 'NemesIIS.Checks.ps1')).
+            AddArgument(@('first.example.test', 'second.example.test')).AddArgument($options)
+        $progressInput = New-Object 'Management.Automation.PSDataCollection[psobject]'
+        $progressInput.Complete()
+        $progressOutput = New-Object 'Management.Automation.PSDataCollection[psobject]'
+        $progressHandle = $progressPipeline.BeginInvoke($progressInput, $progressOutput)
+        $deadline = (Get-Date).AddSeconds(10)
+        while ($progressPipeline.Streams.Progress.Count -eq 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 10 }
+        Assert-True ($progressPipeline.Streams.Progress.Count -gt 0 -and $progressOutput.Count -eq 0) 'Current server is reported before a slow connection produces any results'
+        & {
+            $receiveNode = $ast.Find({
+                param($node)
+                $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Receive-Results'
+            }, $true)
+            $updateNode = $ast.Find({
+                param($node)
+                $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Update-ScanProgress'
+            }, $true)
+            $receive = $receiveNode.Body.GetScriptBlock()
+            $update = $updateNode.Body.GetScriptBlock()
+            $controls = @{
+                IncidentNotice = [pscustomobject]@{ Visibility = 'Collapsed' }
+                AttackNotice = [pscustomobject]@{ Visibility = 'Collapsed' }
+                ScanProgress = [pscustomobject]@{ Text = '' }
+            }
+            $state = @{
+                Output = $progressOutput; Results = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
+                Seen = 0; ErrorsSeen = 0; ProgressSeen = 0; Worker = $progressPipeline
+                CurrentTarget = 'Starting...'; Stopwatch = [pscustomobject]@{ Elapsed = [timespan]::FromSeconds(90061) }
+            }
+            & $receive
+            & $update
+            Assert-Equal $controls.ScanProgress.Text 'Elapsed: 25:01:01 | Current server: first.example.test (1 of 2)' 'Progress shows elapsed hours beyond one day and the active server'
+            [void]$progressPipeline.EndInvoke($progressHandle)
+            & $receive
+            & $update
+            Assert-Equal $controls.ScanProgress.Text 'Elapsed: 25:01:01 | Current server: second.example.test (2 of 2)' 'Progress advances after an earlier server connection fails'
+            Assert-Equal $state.Results.Count 3 'Progress records never become scan results'
+            $state.CurrentTarget = 'None (Cancelled)'
+            & $update
+            Assert-True ($controls.ScanProgress.Text -match '25:01:01.*None \(Cancelled\)') 'Final display retains elapsed time without claiming a server is still scanning'
+        }
+    }
+    finally { $progressPipeline.Dispose() }
+    & {
+        foreach ($name in @('Receive-Results', 'Update-ScanProgress', 'Complete-Run')) {
+            $definition = $ast.Find({
+                param($node)
+                $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+            }, $true)
+            . ([scriptblock]::Create($definition.Extent.Text))
+        }
+        function Set-Running { param([bool]$Running) }
+        $timer = [pscustomobject]@{}
+        $timer | Add-Member ScriptMethod Stop {}
+        $mockWorker = [pscustomobject]@{ Streams = [pscustomobject]@{ Error = @(); Progress = @() } }
+        $mockWorker | Add-Member ScriptMethod EndInvoke { param($Handle) }
+        $mockWorker | Add-Member ScriptMethod Dispose {}
+        $controls = @{
+            Status = [pscustomobject]@{ Text = '' }
+            ScanProgress = [pscustomobject]@{ Text = '' }
+        }
+        $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+        $state = @{
+            Worker = $mockWorker; Handle = 'mock'; StopHandle = $null; Output = @()
+            Results = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
+            Seen = 0; ErrorsSeen = 0; ProgressSeen = 0; RunStatus = 'Running'
+            Finished = $null; Stopwatch = $stopwatch; CurrentTarget = 'first.example.test (1 of 2)'
+        }
+        Complete-Run 'Cancelled'
+        Assert-True (-not $stopwatch.IsRunning -and $state.RunStatus -eq 'Cancelled') 'Cancellation stops the elapsed timer and preserves run status'
+        Assert-True ($controls.ScanProgress.Text -match 'Elapsed: \d{2}:\d{2}:\d{2} \| Current server: None \(Cancelled\)') 'Cancellation leaves the final elapsed time visible'
+    }
+    Write-Output 'PASS: Live server progress, elapsed duration and failure transition'
 
     $blockedFixture = Join-Path $temp 'blocked-checks.ps1'
     "throw (New-Object System.Management.Automation.PSSecurityException 'AuthorizationManager check failed.')" |
