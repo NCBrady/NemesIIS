@@ -872,7 +872,7 @@ GET /missing-query 200
             $node.Expression.Extent.Text -eq '$controls.Run' -and $node.Member.Value -eq 'Add_Click'
     }, $true)
     Assert-True ($runNode.Extent.Text.Contains('$controls.AspNetTempPaths.Text')) 'Run action passes custom ASP.NET roots to the worker'
-    Assert-True ($runNode.Extent.Text.Contains('$state.ProgressSeen = 0') -and $runNode.Extent.Text.Contains('[Diagnostics.Stopwatch]::StartNew()')) 'A new run resets progress and starts a fresh elapsed timer'
+    Assert-True ($runNode.Extent.Text.Contains('[hashtable]::Synchronized') -and $runNode.Extent.Text.Contains('[Diagnostics.Stopwatch]::StartNew()')) 'A new run resets shared progress and starts a fresh elapsed timer'
     $versionLabel = $markup.SelectSingleNode("//w:TextBlock[@x:Name='VersionLabel']", $ns)
     Assert-Equal $versionLabel.GetAttribute('Grid.Column') '1' 'Version occupies the right-hand status column'
     Assert-Equal $versionLabel.GetAttribute('HorizontalAlignment') 'Right' 'Version is aligned to the bottom right'
@@ -938,10 +938,11 @@ GET /missing-query 200
     }, $true)
     $worker = $workerAssignment.Right.Expression.ScriptBlock.GetScriptBlock()
     $options.LogPath = $temp; $options.CheckIds = @('Indicators', 'StatusSummary')
+    $workerProgress = [hashtable]::Synchronized(@{ CurrentTarget = 'Starting...' })
     $pipeline = [powershell]::Create()
     try {
         [void]$pipeline.AddScript($worker.ToString()).AddArgument((Join-Path $PSScriptRoot 'NemesIIS.Checks.ps1')).
-            AddArgument(@('localhost')).AddArgument($options)
+            AddArgument(@('localhost')).AddArgument($options).AddArgument($workerProgress)
         $inputData = New-Object 'Management.Automation.PSDataCollection[psobject]'
         $inputData.Complete()
         $outputData = New-Object 'Management.Automation.PSDataCollection[psobject]'
@@ -991,7 +992,7 @@ GET /missing-query 200
             $state = @{
                 Output = @($outputData[1], [pscustomobject]@{ Status = 'Error' })
                 Results = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
-                Seen = 0; ErrorsSeen = 0; ProgressSeen = 0
+                Seen = 0; ErrorsSeen = 0; Progress = @{ CurrentTarget = 'Starting...' }
                 Worker = [pscustomobject]@{ Streams = [pscustomobject]@{ Error = @(); Progress = @() } }
             }
             & $receive
@@ -1039,7 +1040,7 @@ GET /missing-query 200
         $workerAttackOptions = $options.Clone()
         $workerAttackOptions.CheckIds = @('NemesIISAttackRequests'); $workerAttackOptions.LogPath = $workerAttackRoot
         [void]$attackPipeline.AddScript($worker.ToString()).AddArgument((Join-Path $PSScriptRoot 'NemesIIS.Checks.ps1')).
-            AddArgument(@('localhost')).AddArgument($workerAttackOptions)
+            AddArgument(@('localhost')).AddArgument($workerAttackOptions).AddArgument($workerProgress)
         $workerAttackResults = @($attackPipeline.Invoke())
         Assert-Equal $attackPipeline.Streams.Error.Count 0 'Attack check completes in the actual background worker'
         Assert-True ($workerAttackResults.Count -eq 1 -and $workerAttackResults[0].Status -eq 'Action required' -and $workerAttackResults[0].InvestigationLead) 'Background worker returns a high-priority attack finding'
@@ -1060,7 +1061,7 @@ GET /missing-query 200
         $workerAspOptions = $options.Clone()
         $workerAspOptions.CheckIds = @('AspNetArtifacts'); $workerAspOptions.AspNetTempPaths = @($aspRoot)
         [void]$aspPipeline.AddScript($worker.ToString()).AddArgument((Join-Path $PSScriptRoot 'NemesIIS.Checks.ps1')).
-            AddArgument(@('localhost')).AddArgument($workerAspOptions)
+            AddArgument(@('localhost')).AddArgument($workerAspOptions).AddArgument($workerProgress)
         $workerAspResults = @($aspPipeline.Invoke())
         Assert-Equal $aspPipeline.Streams.Error.Count 0 'Artifact scan completes in the actual background worker'
         Assert-True ($workerAspResults.Count -eq 1 -and $workerAspResults[0].Total -eq 9 -and $workerAspResults[0].InvestigationLead) 'Worker collects custom cache matches and exposes incident guidance'
@@ -1163,7 +1164,7 @@ function Invoke-Command {
     try {
         [void]$remotePipeline.AddScript($remoteMocks + "`n" + '$worker = {' + $worker.ToString() + '}; & $worker @args').
             AddArgument((Join-Path $PSScriptRoot 'NemesIIS.Checks.ps1')).
-            AddArgument(@('bad.example.test', 'dp.example.test')).AddArgument($options)
+            AddArgument(@('bad.example.test', 'dp.example.test')).AddArgument($options).AddArgument($workerProgress)
         $remoteResults = @($remotePipeline.Invoke())
         Assert-Equal $remotePipeline.Streams.Error.Count 0 'Remote dispatch handles connection failures explicitly'
         Assert-Equal $remoteResults.Count 3 'Other servers continue after connection failure'
@@ -1181,23 +1182,25 @@ function New-PSSessionOption {
 }
 function Invoke-Command {
     param($ComputerName, $Authentication, $SessionOption, $ScriptBlock, $ArgumentList, $ErrorAction)
-    Start-Sleep -Milliseconds 800
+    Start-Sleep -Milliseconds 1200
     if ($ComputerName -eq 'first.example.test') { throw 'Mock connection failed' }
     & $ScriptBlock $ArgumentList
 }
 '@
     $progressPipeline = [powershell]::Create()
     try {
+        $sharedProgress = [hashtable]::Synchronized(@{ CurrentTarget = 'Starting...' })
         [void]$progressPipeline.AddScript($progressMocks + "`n" + '$worker = {' + $worker.ToString() + '}; & $worker @args').
             AddArgument((Join-Path $PSScriptRoot 'NemesIIS.Checks.ps1')).
-            AddArgument(@('first.example.test', 'second.example.test')).AddArgument($options)
+            AddArgument(@('first.example.test', 'second.example.test', 'third.example.test')).AddArgument($options).
+            AddArgument($sharedProgress)
         $progressInput = New-Object 'Management.Automation.PSDataCollection[psobject]'
         $progressInput.Complete()
         $progressOutput = New-Object 'Management.Automation.PSDataCollection[psobject]'
         $progressHandle = $progressPipeline.BeginInvoke($progressInput, $progressOutput)
         $deadline = (Get-Date).AddSeconds(10)
-        while ($progressPipeline.Streams.Progress.Count -eq 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 10 }
-        Assert-True ($progressPipeline.Streams.Progress.Count -gt 0 -and $progressOutput.Count -eq 0) 'Current server is reported before a slow connection produces any results'
+        while ($sharedProgress.CurrentTarget -ne 'first.example.test (1 of 3)' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 10 }
+        Assert-True ($sharedProgress.CurrentTarget -eq 'first.example.test (1 of 3)' -and $progressOutput.Count -eq 0 -and -not $progressHandle.IsCompleted) 'Current server is reported before a slow connection produces any results'
         & {
             $receiveNode = $ast.Find({
                 param($node)
@@ -1216,17 +1219,28 @@ function Invoke-Command {
             }
             $state = @{
                 Output = $progressOutput; Results = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
-                Seen = 0; ErrorsSeen = 0; ProgressSeen = 0; Worker = $progressPipeline
+                Seen = 0; ErrorsSeen = 0; Progress = $sharedProgress; Worker = $progressPipeline
                 CurrentTarget = 'Starting...'; Stopwatch = [pscustomobject]@{ Elapsed = [timespan]::FromSeconds(90061) }
             }
             & $receive
             & $update
-            Assert-Equal $controls.ScanProgress.Text 'Elapsed: 25:01:01 | Current server: first.example.test (1 of 2)' 'Progress shows elapsed hours beyond one day and the active server'
+            Assert-Equal $controls.ScanProgress.Text 'Elapsed: 25:01:01 | Current server: first.example.test (1 of 3)' 'Progress shows elapsed hours beyond one day and the active server'
+            $deadline = (Get-Date).AddSeconds(10)
+            while ($sharedProgress.CurrentTarget -ne 'second.example.test (2 of 3)' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 10 }
+            Assert-True (-not $progressHandle.IsCompleted) 'Second target is observed while scanning is still running'
+            & $receive
+            & $update
+            Assert-Equal $controls.ScanProgress.Text 'Elapsed: 25:01:01 | Current server: second.example.test (2 of 3)' 'Progress advances after the first connection fails'
+            $deadline = (Get-Date).AddSeconds(10)
+            while ($sharedProgress.CurrentTarget -ne 'third.example.test (3 of 3)' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 10 }
+            Assert-True (-not $progressHandle.IsCompleted) 'Third target is observed while scanning is still running'
+            & $receive
+            & $update
+            Assert-Equal $controls.ScanProgress.Text 'Elapsed: 25:01:01 | Current server: third.example.test (3 of 3)' 'Progress advances to the third server before its checks finish'
             [void]$progressPipeline.EndInvoke($progressHandle)
             & $receive
             & $update
-            Assert-Equal $controls.ScanProgress.Text 'Elapsed: 25:01:01 | Current server: second.example.test (2 of 2)' 'Progress advances after an earlier server connection fails'
-            Assert-Equal $state.Results.Count 3 'Progress records never become scan results'
+            Assert-Equal $state.Results.Count 5 'Server progress never becomes a scan result'
             $state.CurrentTarget = 'None (Cancelled)'
             & $update
             Assert-True ($controls.ScanProgress.Text -match '25:01:01.*None \(Cancelled\)') 'Final display retains elapsed time without claiming a server is still scanning'
@@ -1255,7 +1269,7 @@ function Invoke-Command {
         $state = @{
             Worker = $mockWorker; Handle = 'mock'; StopHandle = $null; Output = @()
             Results = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
-            Seen = 0; ErrorsSeen = 0; ProgressSeen = 0; RunStatus = 'Running'
+            Seen = 0; ErrorsSeen = 0; Progress = @{ CurrentTarget = 'first.example.test (1 of 2)' }; RunStatus = 'Running'
             Finished = $null; Stopwatch = $stopwatch; CurrentTarget = 'first.example.test (1 of 2)'
         }
         Complete-Run 'Cancelled'
@@ -1271,7 +1285,7 @@ function Invoke-Command {
         $initialization = [powershell]::Create()
         try {
             [void]$initialization.AddScript($worker.ToString()).AddArgument($path).
-                AddArgument(@('localhost')).AddArgument($options)
+                AddArgument(@('localhost')).AddArgument($options).AddArgument($workerProgress)
             $rows = @($initialization.Invoke())
             Assert-Equal $initialization.Streams.Error.Count 0 'Initialization failure reported as explicit result'
             Assert-Equal $rows.Count 1 'Initialization failure emits one result and stops checks'

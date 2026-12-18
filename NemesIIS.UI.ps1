@@ -3,9 +3,10 @@
 Read-only NemesIIS evidence collection for SCCM servers hosting IIS.
 .NOTES
 Author: Niall Brady
-Version: 1.7
+Version: 1.8
 Released: 2026-12-18
 Version history (record every future version change here):
+1.8 - 2026/12/18 - Fix the current-server display during multi-server scans.
 1.7 - 2026/12/18 - Identify selected evidence servers and show attack log paths in the alert.
 1.6 - 2026/12/18 - Show elapsed scan time and the server currently being scanned.
 1.5 - 2026/12/18 - Flag likely NemesIIS attack requests with prominent alerts and evidence.
@@ -215,7 +216,7 @@ foreach ($entry in $script:NemesIISCheckNames.GetEnumerator()) {
 
 $state = @{
     Worker = $null; Handle = $null; StopHandle = $null; CancelRequested = $false
-    Output = $null; Seen = 0; ErrorsSeen = 0; ProgressSeen = 0
+    Output = $null; Seen = 0; ErrorsSeen = 0; Progress = $null
     Stopwatch = $null; CurrentTarget = 'Not started'
     Results = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
     Options = $null; Targets = @(); Started = $null; Finished = $null; RunStatus = 'Not started'
@@ -244,13 +245,7 @@ function Update-ScanProgress {
     $controls.ScanProgress.Text = "Elapsed: $duration | Current server: $($state.CurrentTarget)"
 }
 function Receive-Results {
-    while ($state.ProgressSeen -lt $state.Worker.Streams.Progress.Count) {
-        $progress = $state.Worker.Streams.Progress[$state.ProgressSeen]
-        if ($progress.ActivityId -eq 917 -and $progress.Activity -eq 'NemesIIS server scan') {
-            $state.CurrentTarget = "$($progress.CurrentOperation) ($($progress.StatusDescription))"
-        }
-        $state.ProgressSeen++
-    }
+    $state.CurrentTarget = [string]$state.Progress.CurrentTarget
     while ($state.Seen -lt $state.Output.Count) {
         $result = $state.Output[$state.Seen]
         $state.Results.Add($result)
@@ -316,9 +311,8 @@ function Complete-Run {
 }
 
 $workerScript = {
-    param($CorePath, $Targets, $Options)
+    param($CorePath, $Targets, $Options, $Progress)
     $ErrorActionPreference = 'Stop'
-    $ProgressPreference = 'Continue'
     try {
         . $CorePath
         $coreText = Get-Content -LiteralPath $CorePath -Raw
@@ -341,7 +335,7 @@ $workerScript = {
     $targetIndex = 0
     foreach ($target in $Targets) {
         $targetIndex++
-        Write-Progress -Id 917 -Activity 'NemesIIS server scan' -Status "$targetIndex of $($Targets.Count)" -CurrentOperation $target
+        $Progress.CurrentTarget = "$target ($targetIndex of $($Targets.Count))"
         try {
             if ($target -in @('localhost', '.', $env:COMPUTERNAME)) {
                 Invoke-NemesIISChecks -Options $Options | ConvertTo-NemesIISViewResult -Target $target
@@ -399,18 +393,20 @@ $controls.Run.Add_Click({
             AspNetTempPaths = @($controls.AspNetTempPaths.Text -split '\r?\n' |
                 ForEach-Object { $_.Trim() } | Where-Object { $_ })
         }
-        $state.Results.Clear(); $state.Seen = 0; $state.ErrorsSeen = 0; $state.ProgressSeen = 0
+        $state.Results.Clear(); $state.Seen = 0; $state.ErrorsSeen = 0
         $controls.IncidentNotice.Visibility = 'Collapsed'
         $controls.AttackNotice.Visibility = 'Collapsed'
         $state.CancelRequested = $false; $state.StopHandle = $null
         $state.Options = $options; $state.Targets = $targets
         $state.Started = (Get-Date).ToString('o'); $state.Finished = $null; $state.RunStatus = 'Running'
         $state.Stopwatch = [Diagnostics.Stopwatch]::StartNew(); $state.CurrentTarget = 'Starting...'
+        $state.Progress = [hashtable]::Synchronized(@{ CurrentTarget = 'Starting...' })
         Update-ScanProgress
         $controls.SelectedResultTarget.Text = 'Selected result target: none'
         $controls.Details.Text = 'Select a result to see evidence.'
         $state.Worker = [powershell]::Create()
-        [void]$state.Worker.AddScript($workerScript.ToString()).AddArgument($corePath).AddArgument($targets).AddArgument($options)
+        [void]$state.Worker.AddScript($workerScript.ToString()).AddArgument($corePath).AddArgument($targets).
+            AddArgument($options).AddArgument($state.Progress)
         $state.Output = New-Object 'System.Management.Automation.PSDataCollection[psobject]'
         $inputCollection = New-Object 'System.Management.Automation.PSDataCollection[psobject]'
         $inputCollection.Complete()

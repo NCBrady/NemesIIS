@@ -1,7 +1,7 @@
 # NemesIIS SCCM / IIS verification
 
 - **Author:** Niall Brady
-- **Version:** 1.7
+- **Version:** 1.8
 - **Release date:** 18 December 2026
 
 A read-only Windows PowerShell UI based on
@@ -499,6 +499,8 @@ Each published code update increments the application version: 1.0 through
 1.9, then 2.0 through 2.9, and so on. Record each future version change and
 its date in the version history in the main UI script as well.
 
+- **1.8 - 18 December 2026:** fix the current-server display during
+  multi-server scans.
 - **1.7 - 18 December 2026:** identify selected evidence targets and show
   attack log paths in the alert.
 - **1.6 - 18 December 2026:** show elapsed scan time and current server.
